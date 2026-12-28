@@ -70,10 +70,15 @@ public final class CutawayData {
         }
         ensure();
         int previous = GL11.glGetInteger(GL31.GL_TEXTURE_BUFFER);
+        int oldTexture = GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER);
         GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, buffer);
         try {
             GL15.glBufferData(GL31.GL_TEXTURE_BUFFER, data.values, GL15.GL_STREAM_DRAW);
+            // Attach again after every resize. Some drivers may keep the old size and read zeros past it.
+            GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, texture);
+            GL31.glTexBuffer(GL31.GL_TEXTURE_BUFFER, GL30.GL_RGBA32F, buffer);
         } finally {
+            GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, oldTexture);
             GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, previous);
         }
         uploadedData = data;
