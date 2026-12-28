@@ -6,6 +6,7 @@ final class OcclusionShaders {
 
     private static final String TERRAIN =
             CutawayData.SHADER
+                    + TreeCards.CROWN
                     + """
         flat in float vOPSourceBase;
         flat in int vOPGeneratedRoof;
@@ -14,8 +15,7 @@ final class OcclusionShaders {
         uniform int uOPAtlasIdentity;
         in vec3 vOPStructure;
         in vec3 vOPLift;
-        flat in float vOPTreeFade;
-        flat in vec3 vOPPlantBase;
+        flat in vec3 vOPTree;
         uniform int uOPInterior;
         uniform int uOPRoundedWalls;
         uniform float uOPHiddenWallOpacity;
@@ -24,8 +24,11 @@ final class OcclusionShaders {
         uniform int uOPForeignUpperCount;
         uniform int uOPRoomShadeCount;
         uniform int uOPRoomShadeOffset;
+        uniform vec4 uOPShadeBounds;
         uniform vec3 uOPEye;
         float opRoomAt(vec2 tile) {
+          // Most outdoor pixels are outside every shaded room, even with a large hotel in view.
+          if (any(lessThan(tile,uOPShadeBounds.xy)) || any(greaterThanEqual(tile,uOPShadeBounds.zw))) return 1.0;
           for (int i=0;i<uOPRoomShadeCount;i++) {
             vec4 r=texelFetch(uOPData,uOPRoomShadeOffset+i*2);
             if (all(greaterThanEqual(tile,r.xy)) && all(lessThan(tile,r.zw)))
@@ -33,8 +36,12 @@ final class OcclusionShaders {
           }
           return 1.0;
         }
+        // Object fragments check the visible face during rejection and again during lighting.
+        // Reuse only that result, keeping the separate root test for attachments across a wall.
+        float opFaceLight=-1.0;
         float oldPointRoomLight() {
           if (uOPInterior==0 || uOPRoomShadeCount==0) return 1.0;
+          if (opFaceLight>=0.0) return opFaceLight;
           vec3 world=vOPStructure+uOPOrigin;
           if (world.y<uOPFloor-2.4494896-0.05 || world.y>=uOPFloor-0.015) return 1.0;
           vec2 tile=-world.xz;
@@ -114,9 +121,15 @@ final class OcclusionShaders {
             if (root.y>=uOPFloor-2.4494896-0.05 && root.y<uOPFloor-0.015
                 && opRoomAt(-root.xz)<=0.001) discard;
             // A wall-mounted model's pivot can lie across the boundary from its visible face.
-            if (oldPointRoomLight()<=0.001) discard;
+            opFaceLight=oldPointRoomLight();
+            if (opFaceLight<=0.001) discard;
           }
-          if (vOPTreeFade>0.0 && fadeNoise()>=1.0-vOPTreeFade) discard;
+          float treeFade=vOPTree.x;
+          // The two fades move in opposite directions when a solid trunk becomes a whole-tree
+          // outline. Keep the crown hidden throughout that transition.
+          if (vOPTree.y>0.0 && opTreeCrown(vOPStructure-vOPObjectRoot,vOPTree.z))
+            treeFade=min(1.0,treeFade+vOPTree.y);
+          if (treeFade>=1.0 || (treeFade>0.0 && fadeNoise()>=1.0-treeFade)) discard;
           // Native underground rendering caps the displayed levels globally,
           // including streets and vegetation outside the occupied room.
           if (uOPFloor<=0.0 && (vOPSourceBase>=uOPFloor-0.015
@@ -128,18 +141,22 @@ final class OcclusionShaders {
             if (fadeNoise()>=1.0-opOpeningMin(vOPOpening).w) discard;
             return;
           }
+          // Open streets often have neither structural rules nor upper levels selected.
+          if (uOPWallCount==0 && uOPRoomCount==0 && uOPForeignUpperCount==0) return;
           vec3 world = vOPStructure + uOPOrigin;
           vec2 tile = -world.xz;
           // Never cut terrain at or below the player's walking floor, including
           // roads and lawns. Ignore vegetation and water altogether.
           if (world.y<=uOPFloor-2.4494896+0.05) return;
-          ivec4 candidates=opSpatial(tile);
+          ivec4 candidates=uOPWallCount==0 ? ivec4(0) : opSpatial(tile);
+          if (candidates.y==0 && candidates.w==0 && uOPRoomCount==0 && uOPForeignUpperCount==0) return;
+          // Shell floors and billboard trees use separate textures and have no atlas page.
+          if (vOPSourceBase < -99999.0 && (vFlags & (FLAG_BAKED_FLOOR|FLAG_BILLBOARD))!=0) candidates.w=0;
           for (int n=0;n<candidates.w;n++) {
             int roofIndex=opSpatialRule(candidates.z+n);
             int i=uOPStructureWallCount+roofIndex*2;
             if (uOPAtlasIdentity!=int(opFade(i))) continue;
-            vec4 rect=opRoofRect(roofIndex);
-            if (any(greaterThan(abs(vRect-rect),vec4(0.000002)))) continue;
+            if (any(notEqual(opAtlasCodes(vRect),opRoofRect(roofIndex)))) continue;
             vec4 a=opWall(i);
             vec4 b=opWall(i+1);
             if (world.y>=a.z && world.y<=b.z
@@ -233,6 +250,12 @@ final class OcclusionShaders {
         }
         """;
 
+    // VP declares vAtlas after the vertex lookup helper. Decode its slot directly from aDraw there.
+    private static String shellPages(String code, String slot) {
+        return code.replace("uniform int uOPAtlasIdentity;", "uniform int uOPAtlasPages[ATLAS_SLOTS];")
+                .replace("uOPAtlasIdentity", "uOPAtlasPages[" + slot + "]");
+    }
+
     static String shader(String path, String source) {
         if (source == null || source.contains("void oldPointInterior()")) {
             return source;
@@ -273,12 +296,29 @@ final class OcclusionShaders {
                         || path.equals("iris/far_shell_fragment.glsl")
                         || path.equals("puddle.frag");
         if (terrainFragment) {
+            // Only recognized switch plates with an active native indicator carry a nonzero code.
+            // Use VP's emissive material before applying OldPoint's room attenuation.
+            if (path.equals("gbuffer.frag") && source.contains("glow ? MATERIAL_GLOW")) {
+                source = source.replace("void main() {", SwitchIndicator.GLOW + "\nvoid main() {")
+                        .replace("float material = glow ?", """
+                            if (uOPInterior!=0 && vOPObjectKind==2 && vOPOpening>=0) {
+                              int indicator=int(opOpeningMax(vOPOpening).w);
+                              if (indicator!=0 && oldPointSwitchPixel(indicator,vOPStructure-vOPObjectRoot)) {
+                                s.albedo=(indicator>=9 ? vec3(205.0,40.0,24.0) : vec3(228.0,115.0,38.0))/255.0;
+                                glow=true;
+                              }
+                            }
+                            float material = glow ?""");
+            }
             // Surface helpers can call this before TERRAIN is inserted near main.
             // GLSL requires a declaration before such calls.
             var version = java.util.regex.Pattern.compile("(?m)^\\s*#version[^\\r\\n]*").matcher(source);
             int declarationAt = version.find() ? version.end() : 0;
             source = source.substring(0, declarationAt) + "\nfloat oldPointRoomLight();\n"
                     + source.substring(declarationAt);
+            // The far shell has already resolved snow into a local albedo by the time it applies lighting.
+            String wetAlbedo = path.equals("far_shell.frag") && source.contains("wetGround(shade(albedo,")
+                    ? "albedo" : "s.albedo";
             // Preserve native room blackness only when that native feature is enabled.
             source =
                     source.replaceAll(
@@ -289,7 +329,7 @@ final class OcclusionShaders {
                                     "s.albedo = s.albedo*oldPointRoomLight();\n  vec3 color = shade(")
                             .replace(
                                     "vec3 color = wetGround(",
-                                    "s.albedo = s.albedo*oldPointRoomLight();\n  vec3 color = wetGround(");
+                                    wetAlbedo + " *= oldPointRoomLight();\n  vec3 color = wetGround(");
             // Declare before the existing surface helpers as well as our cutaway.
             source =
                     source.replace("flat in vec4 vRect;", "flat in vec4 vRect;\nflat in int vOPOpening;")
@@ -312,7 +352,7 @@ final class OcclusionShaders {
             }
             return source.replace(
                             "out vec3 vPos;",
-                            "out vec3 vPos;\nout vec3 vOPStructure;\nout vec3 vOPLift;\nflat out float vOPTreeFade;\nflat out vec3 vOPPlantBase;\nflat out vec3 vOPObjectRoot;\nflat out int vOPObjectKind;\nflat out int vOPModelIndex;\nflat out float vOPSourceBase;\nflat out int vOPGeneratedRoof;"
+                            "out vec3 vPos;\nout vec3 vOPStructure;\nout vec3 vOPLift;\nflat out vec3 vOPTree;\nflat out vec3 vOPObjectRoot;\nflat out int vOPObjectKind;\nflat out int vOPModelIndex;\nflat out float vOPSourceBase;\nflat out int vOPGeneratedRoof;"
                                     + OpeningLookup.SHADER)
                     .replace("vPos = pulled(v, uEye);", plantVaryings() + "\n  vPos = pulled(v, uEye);")
                     .replace(
@@ -323,27 +363,30 @@ final class OcclusionShaders {
             if (source.contains("out vec3 vOPStructure;")) {
                 return source;
             }
+            String lookup = source.contains("vAtlas = aDraw >> ATLAS_SLOT_SHIFT;")
+                    ? shellPages(OpeningLookup.SHADER, "aDraw >> ATLAS_SLOT_SHIFT") : OpeningLookup.SHADER;
             return source.replace(
                             "out vec3 vPos;",
-                            "out vec3 vPos;\nout vec3 vOPStructure;\nout vec3 vOPLift;\nflat out float vOPTreeFade;\nflat out vec3 vOPPlantBase;\nflat out vec3 vOPObjectRoot;\nflat out int vOPObjectKind;\nflat out int vOPModelIndex;\nflat out float vOPSourceBase;\nflat out int vOPGeneratedRoof;"
-                                    + OpeningLookup.SHADER)
+                            "out vec3 vPos;\nout vec3 vOPStructure;\nout vec3 vOPLift;\nflat out vec3 vOPTree;\nflat out vec3 vOPObjectRoot;\nflat out int vOPObjectKind;\nflat out int vOPModelIndex;\nflat out float vOPSourceBase;\nflat out int vOPGeneratedRoof;"
+                                    + lookup)
                     // 0.1.6 batches shell origins in records: the built-in and
                     // Iris shaders now use origin/shellOrigin instead of aOrigin.
                     .replaceAll(
                             "vPos = aPos \\+ (aOrigin|origin|shellOrigin)\\.xyz;",
-                            "vOPGeneratedRoof = int((aFlags & 1073741824)!=0 && (aFlags & (FLAG_ROOTED | FLAG_STANDING))==0);\n  vOPSourceBase = -100000.0;\n  vOPTreeFade = 0.0;\n  vOPPlantBase = vec3(0.0);\n  vOPObjectRoot = vec3(0.0);\n  vOPObjectKind = 0;\n  vOPModelIndex = -1;\n  vOPStructure = aPos + $1.xyz;\n  vOPLift = vec3(0.0);\n  vPos = vOPStructure;")
+                            "vOPGeneratedRoof = int((aFlags & 1073741824)!=0 && (aFlags & (FLAG_ROOTED | FLAG_STANDING))==0);\n  vOPSourceBase = -100000.0;\n  vOPTree = vec3(0.0);\n  vOPObjectRoot = vec3(0.0);\n  vOPObjectKind = 0;\n  vOPModelIndex = -1;\n  vOPStructure = aPos + $1.xyz;\n  vOPLift = vec3(0.0);\n  vPos = vOPStructure;")
                     .replace(
                             "vNormal =",
-                            "vOPOpening = vOPGeneratedRoof!=0 ? -1 : oldPointOpeningIndex(vOPStructure,vOPObjectRoot,0,-1,aRect,aFlags);\n  vOPLift = vPos - vOPStructure;\n  vNormal =");
+                            "vOPOpening = vOPGeneratedRoof!=0 || (aFlags & (FLAG_BAKED_FLOOR|FLAG_BILLBOARD))!=0"
+                                    + " ? -1 : oldPointOpeningIndex(vOPStructure,vOPObjectRoot,0,-1,aRect,aFlags);"
+                                    + "\n  vOPLift = vPos - vOPStructure;\n  vNormal =");
         }
         if (path.equals("gbuffer.frag")
                 || path.equals("forward.frag")
                 || path.equals("gbuffer_shell.frag")
                 || path.equals("far_shell.frag")
                 || path.equals("puddle.frag")) {
-            return source.replace(
-                    "void main() {",
-                    TERRAIN + "\nvoid main() {\n  oldPointInterior();");
+            String terrain = source.contains("atlasSprite(vAtlas,") ? shellPages(TERRAIN, "vAtlas") : TERRAIN;
+            return source.replace("void main() {", terrain + "\nvoid main() {\n  oldPointInterior();");
         }
         if (path.equals("iris/mesh_fragment.glsl")) {
             return source.replace("void prologue() {", TERRAIN + "\nvoid prologue() {")
@@ -383,18 +426,9 @@ final class OcclusionShaders {
             vOPObjectKind = v.opObjectKind;
             vOPModelIndex = v.opModelIndex;
             vOPOpening = vOPGeneratedRoof!=0 ? -1 : oldPointOpeningIndex(vOPStructure,vOPObjectRoot,vOPObjectKind,vOPModelIndex,v.rect,v.flags);
-            vOPTreeFade = 0.0;
-            if (uPlants != 0 && (v.flags & FLAG_GRASS) == 0)
-              vOPTreeFade = oldPointTreeFade(v.opObjectRoot,-1);
-            else if (uModels != 0 && v.opModelIndex >= 0)
-              vOPTreeFade = oldPointTreeFade(v.opObjectRoot,v.opModelIndex);
-            vOPPlantBase = v.mesh.xyz;
-            if (uPlants != 0) {
-              int opSlot = (gl_VertexID / PLANT_VERTICES) * PLANT_TEXELS;
-              vec2 opFoot0 = texelFetch(uPlantSlots, opSlot).xy;
-              vec2 opFoot1 = texelFetch(uPlantSlots, opSlot + 1).xy;
-              vOPPlantBase += vec3(opFoot0.x, opFoot0.y, opFoot1.x);
-            }
+            vOPTree = v.opTree;
+            if (uModels != 0 && v.opModelIndex >= 0)
+              vOPTree = opTreeState(v.opObjectRoot,v.opModelIndex);
             """;
     }
 }

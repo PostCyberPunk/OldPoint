@@ -11,6 +11,7 @@ final class CameraDrawing {
     private static Field drawerView;
     private static boolean reportedCenterMismatch;
     private static final ThreadLocal<CameraCapture.Snapshot> drawing = new ThreadLocal<>();
+    private static final ThreadLocal<Object> onFootScene = new ThreadLocal<>();
 
     private CameraDrawing() {}
 
@@ -22,10 +23,12 @@ final class CameraDrawing {
             }
             Frame frame = (Frame) drawerFrame.get(drawer);
             drawing.set(CameraCapture.snapshot(frame));
+            onFootScene.set(frame.cameraShot.seated ? null : frame.scene);
             Interior.begin(frame.scene);
             TreeClearing.begin(frame.scene);
         } catch (ReflectiveOperationException error) {
             report(error);
+            onFootScene.remove();
             drawing.set(CameraCapture.NORMAL);
         }
     }
@@ -40,6 +43,7 @@ final class CameraDrawing {
                 try {
                     RoofModels.end();
                 } finally {
+                    onFootScene.remove();
                     drawing.remove();
                 }
             }
@@ -92,6 +96,11 @@ final class CameraDrawing {
             report(error);
             return false;
         }
+    }
+
+    static CameraCapture.Snapshot shadowCapture(Object scene) {
+        CameraCapture.Snapshot state = drawing.get();
+        return state != null && state.topDown() && scene != null && scene == onFootScene.get() ? state : null;
     }
 
     static boolean drawTopDown() {

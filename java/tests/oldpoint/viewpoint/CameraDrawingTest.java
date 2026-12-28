@@ -36,6 +36,9 @@ public final class CameraDrawingTest {
                 CameraController.yaw = 2;
                 CameraController.active = false;
                 require(CameraDrawing.direction(result), "Drawing retains captured overhead mode");
+                require(CameraDrawing.shadowCapture(frame.scene) == CameraCapture.snapshot(frame),
+                        "Only the current overhead snapshot may share its near map");
+                require(CameraDrawing.shadowCapture(new Frame().scene) == null, "Foreign scenes redraw");
                 near(result[0], -1);
                 near(result[1], 0);
                 near(result[2], 0);
@@ -45,6 +48,11 @@ public final class CameraDrawingTest {
                 require(CameraController.advances == advances, "Drawing must not advance rotation");
                 CameraDrawing.endDrawing();
                 require(!CameraDrawing.drawTopDown(), "End restores fallback mode");
+                require(CameraDrawing.shadowCapture(frame.scene) == null, "End clears shadow binding");
+                frame.cameraShot.seated = true;
+                CameraDrawing.beginDrawing(drawer);
+                require(CameraDrawing.shadowCapture(frame.scene) == null, "Driving always refreshes shadows");
+                CameraDrawing.endDrawing();
                 near(CameraDrawing.weatherActive(), 0);
             }
             case "normal-frame" -> {

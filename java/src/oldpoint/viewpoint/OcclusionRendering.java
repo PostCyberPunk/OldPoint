@@ -9,6 +9,7 @@ final class OcclusionRendering {
     private static final float STOREY = 2.4494896f;
     private static final int MAX_ROOMS = OcclusionRules.MAX_ROOMS, MAX_WALLS = OcclusionRules.MAX_WALLS;
     private static final ThreadLocal<OcclusionSnapshot> drawing = new ThreadLocal<>();
+    private static Field irisGl;
 
     private OcclusionRendering() {}
 
@@ -33,40 +34,50 @@ final class OcclusionRendering {
     static void uniforms(Object value) {
         GlProgram program = (GlProgram) value;
         OpeningFade.program(program);
-        if (program.has("uOPNoCameraClear")) {
-            program.setInt("uOPNoCameraClear", drawing.get() != null && CameraDrawing.drawTopDown() ? 1 : 0);
-        }
-        if (!program.has("uOPInterior") && !program.has("uOPTreeEnabled")) {
+        boolean clear = program.has("uOPNoCameraClear");
+        boolean interior = program.has("uOPInterior");
+        boolean trees = program.has("uOPTreeEnabled");
+        if (!clear && !interior && !trees) {
             return;
         }
-        upload(program, drawing.get(), false);
+        var snapshot = drawing.get();
+        boolean enabled = snapshot != null && CameraDrawing.drawTopDown();
+        if (clear) {
+            program.setInt("uOPNoCameraClear", enabled ? 1 : 0);
+        }
+        if (interior || trees) {
+            upload(program, snapshot, enabled, interior, trees);
+        }
     }
 
     static void irisUniforms(Object value, Object context, boolean shadow) {
         try {
-            GlProgram program = (GlProgram) field(value.getClass(), "gl").get(value);
-            FrameContext frame = (FrameContext) context;
-            if (program.has("uOPNoCameraClear")) {
-                program.setInt(
-                        "uOPNoCameraClear",
-                        Interior.snapshot(frame.scene) != null && CameraDrawing.drawTopDown() && !shadow ? 1 : 0);
+            GlProgram program = (GlProgram) irisField(value.getClass()).get(value);
+            boolean clear = program.has("uOPNoCameraClear");
+            boolean keep = program.has("uOPKeepNearGeometry");
+            boolean interior = program.has("uOPInterior");
+            boolean trees = program.has("uOPTreeEnabled");
+            if (!clear && !keep && !interior && !trees) {
+                return;
             }
-            if (program.has("uOPKeepNearGeometry")) {
-                program.setInt(
-                        "uOPKeepNearGeometry",
-                        Interior.snapshot(frame.scene) != null && CameraDrawing.drawTopDown() && !shadow ? 1 : 0);
+            var snapshot = shadow ? null : Interior.snapshot(((FrameContext) context).scene);
+            boolean enabled = snapshot != null && CameraDrawing.drawTopDown();
+            if (clear) {
+                program.setInt("uOPNoCameraClear", enabled ? 1 : 0);
             }
-            if (program.has("uOPInterior") || program.has("uOPTreeEnabled")) {
-                upload(program, Interior.snapshot(frame.scene), shadow);
+            if (keep) {
+                program.setInt("uOPKeepNearGeometry", enabled ? 1 : 0);
+            }
+            if (interior || trees) {
+                upload(program, snapshot, enabled, interior, trees);
             }
         } catch (ReflectiveOperationException error) {
             report(error);
         }
     }
 
-    private static void upload(GlProgram p, OcclusionSnapshot s, boolean shadow) {
-        boolean enabled = s != null && CameraDrawing.drawTopDown() && !shadow;
-        if (p.has("uOPInterior")) {
+    private static void upload(GlProgram p, OcclusionSnapshot s, boolean enabled, boolean interior, boolean trees) {
+        if (interior) {
             p.setInt("uOPInterior", enabled ? 1 : 0);
         }
         if (p.has("uOPHiddenWallOpacity")) {
@@ -75,13 +86,35 @@ final class OcclusionRendering {
         if (p.has("uOPRoundedWalls")) {
             p.setInt("uOPRoundedWalls", enabled ? 1 : 0);
         }
-        if (p.has("uOPTreeEnabled")) {
+        if (trees) {
             p.setInt("uOPTreeEnabled", enabled && TreeClearing.active() && s.trees().cells().length > 0 ? 1 : 0);
         }
         if (!enabled) {
             CutawayData.bind(p);
             return;
         }
+        CutawayData.Data packedRules = OcclusionRules.forSnapshot(s);
+        CutawayData.upload(packedRules);
+        // Restore texture binding on every use. Only snapshot constants survive a program switch.
+        var samplers = CutawayData.bind(p);
+        if (samplers != null && samplers.uniformsCurrent()) {
+            return;
+        }
+        if (interior) {
+            uploadInterior(p, s, packedRules);
+        }
+        if (trees) {
+            p.setInt("uOPTreeOffset", packedRules.trees());
+            p.set("uOPTreeGrid", s.trees().x(), s.trees().y(), s.trees().width(), s.trees().height());
+            p.set("uOPTreeFloors", s.trees().floor() * STOREY, (float) s.trees().layers());
+            p.set("uOPTreeOrigin", (float) s.originX(), (float) s.originY(), (float) s.originZ());
+        }
+        if (samplers != null) {
+            samplers.uniformsApplied();
+        }
+    }
+
+    private static void uploadInterior(GlProgram p, OcclusionSnapshot s, CutawayData.Data packedRules) {
         p.set("uOPOrigin", (float) s.originX(), (float) s.originY(), (float) s.originZ());
         p.set("uOPFloor", (s.floor() + 1) * STOREY);
         p.set("uOPPlayer", s.playerX(), s.playerY(), s.playerZ());
@@ -91,9 +124,6 @@ final class OcclusionRendering {
         p.setInt("uOPRoomCount", Math.min(MAX_ROOMS, s.upperFloors().size()));
         p.setInt("uOPForeignUpperCount", s.foreignUpperCount());
         p.setInt("uOPRoomShadeCount", s.roomShades().size());
-        CutawayData.Data packedRules = OcclusionRules.forSnapshot(s);
-        CutawayData.upload(s, packedRules);
-        CutawayData.bind(p);
         p.setInt("uOPOccupiedOffset", packedRules.occupied());
         p.setInt("uOPRoomOffset", packedRules.rooms());
         p.setInt("uOPWallOffset", packedRules.walls());
@@ -104,20 +134,27 @@ final class OcclusionRendering {
         int grid = packedRules.spatial() * 4;
         float[] data = packedRules.values();
         p.set("uOPSpatialGrid", data[grid], data[grid + 1], data[grid + 2], data[grid + 3]);
-        p.setInt("uOPOpeningLookup", packedRules.lookup());
+        var bounds = packedRules.openingBounds();
+        p.setInt("uOPOpeningLookup", bounds == null ? -1 : packedRules.lookup());
+        if (bounds != null) {
+            p.set("uOPOpeningMin", bounds.x(), bounds.y(), bounds.z());
+            p.set("uOPOpeningMax", bounds.x2(), bounds.y2(), bounds.z2());
+        }
         p.setInt("uOPRoomShadeOffset", packedRules.shades());
-        if (p.has("uOPTreeEnabled")) {
-            p.setInt("uOPTreeOffset", packedRules.trees());
-            p.set("uOPTreeGrid", s.trees().x(), s.trees().y(), s.trees().width(), s.trees().height());
-            p.set("uOPTreeFloor", s.trees().floor() * STOREY);
-            p.set("uOPTreeOrigin", (float) s.originX(), (float) s.originY(), (float) s.originZ());
+        var shade = packedRules.shadeBounds();
+        if (shade != null && p.has("uOPShadeBounds")) {
+            p.set("uOPShadeBounds", shade.x(), shade.y(), shade.x() + shade.width(), shade.y() + shade.height());
         }
     }
 
-    private static Field field(Class<?> type, String name) throws ReflectiveOperationException {
-        Field f = type.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
+    private static Field irisField(Class<?> type) throws ReflectiveOperationException {
+        Field field = irisGl;
+        if (field == null || field.getDeclaringClass() != type) {
+            field = type.getDeclaredField("gl");
+            field.setAccessible(true);
+            irisGl = field;
+        }
+        return field;
     }
 
     private static void report(Throwable error) {

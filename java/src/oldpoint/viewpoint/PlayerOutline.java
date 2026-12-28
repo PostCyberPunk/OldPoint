@@ -32,6 +32,9 @@ public final class PlayerOutline {
     private static final ThreadLocal<Integer> firstModel = new ThreadLocal<>();
     private static volatile Depth irisDepth;
     private static GlProgram mask, edge;
+    // Drawing-thread scratch space. Only the active prefix is temporarily retargeted.
+    private static int[] savedFlags = new int[0];
+    private static Method targetMethod;
     private static int fbo, colour, depth, width, height;
     private static org.lwjgl.opengl.GLCapabilities context;
     private static boolean failed;
@@ -132,7 +135,17 @@ public final class PlayerOutline {
             throw new IllegalStateException("Player mask texture unit is unavailable");
         }
         Object draws = frame.scene.models;
-        int[] flags = (int[]) field(draws.getClass(), "flags").get(draws), savedFlags = flags.clone();
+        int[] flags = (int[]) field(draws.getClass(), "flags").get(draws);
+        int count = frame.scene.models.count();
+        if (savedFlags.length < count) {
+            savedFlags = new int[flags.length];
+        }
+        System.arraycopy(flags, 0, savedFlags, 0, count);
+        if (targetMethod == null || targetMethod.getDeclaringClass() != models.getClass()) {
+            Method method = models.getClass().getDeclaredMethod("targets", FrameContext.class);
+            method.setAccessible(true);
+            targetMethod = method;
+        }
         Field targeted = field(draws.getClass(), "targeted"), programField = field(models.getClass(), "outline");
         boolean oldTargeted = targeted.getBoolean(draws);
         Object oldOutline = programField.get(models);
@@ -174,21 +187,22 @@ public final class PlayerOutline {
             mask.set("uOPEye", frame.eyeX, frame.eyeY, frame.eyeZ);
             Gl.bind(63, scene.texture);
             glBindSampler(63, 0);
-            for (int i = 0; i < frame.scene.models.count(); i++) {
-                flags[i] = (flags[i] & ~16) | (i >= range.first && i < range.end ? 16 : 0);
+            try {
+                for (int i = 0; i < count; i++) {
+                    flags[i] = (flags[i] & ~16) | (i >= range.first && i < range.end ? 16 : 0);
+                }
+                targeted.setBoolean(draws, true);
+                programField.set(models, mask);
+                if (iris) {
+                    plain.set(scene.vp);
+                }
+                targetMethod.invoke(models, frame);
+            } finally {
+                System.arraycopy(savedFlags, 0, flags, 0, count);
+                targeted.setBoolean(draws, oldTargeted);
+                programField.set(models, oldOutline);
+                plain.set(oldPlain);
             }
-            targeted.setBoolean(draws, true);
-            programField.set(models, mask);
-            if (iris) {
-                plain.set(scene.vp);
-            }
-            Method target = models.getClass().getDeclaredMethod("targets", FrameContext.class);
-            target.setAccessible(true);
-            target.invoke(models, frame);
-            System.arraycopy(savedFlags, 0, flags, 0, flags.length);
-            targeted.setBoolean(draws, oldTargeted);
-            programField.set(models, oldOutline);
-            plain.set(oldPlain);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
             glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
             scissor(range, iris ? scene.vp : oldPlain, viewport);
@@ -202,10 +216,6 @@ public final class PlayerOutline {
             glBindSampler(63, 0);
             Gl.screenTriangle();
         } finally {
-            System.arraycopy(savedFlags, 0, flags, 0, flags.length);
-            targeted.setBoolean(draws, oldTargeted);
-            programField.set(models, oldOutline);
-            plain.set(oldPlain);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
             glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
@@ -374,11 +384,10 @@ public final class PlayerOutline {
     private static final String MASK =
             """
         #version 330
-        #extension GL_ARB_gpu_shader5 : enable
         in vec2 vUv;
         in vec3 vPos;
         #include "constants.glsl"
-        uniform sampler2D uTextures[MODEL_TEXTURES];
+        #include "lib/model_textures.glsl"
         flat in int vTexture;
         uniform sampler2D uOPSceneDepth;
         uniform mat4 uOPSceneVP;
@@ -386,7 +395,7 @@ public final class PlayerOutline {
         uniform vec3 uOPEye;
         out vec4 fragColor;
         void main() {
-          if (texture(uTextures[vTexture],vUv).a<0.5) discard;
+          if (modelTexel(vTexture, vUv, dFdx(vUv), dFdy(vUv)).a<0.5) discard;
           vec4 clip=uOPSceneVP*vec4(vPos,1.0);
           vec2 uv=clip.xy/clip.w*0.5+0.5;
           float hidden=0.0;

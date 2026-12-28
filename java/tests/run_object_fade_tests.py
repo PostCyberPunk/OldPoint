@@ -32,8 +32,14 @@ public class ModelDraws {
 }''',
     'oldpoint/viewpoint/OpeningFade.java': '''package oldpoint.viewpoint;
 public class OpeningFade {
- record Instance(int model,float x,float y,float up,Object bounds,Object art,float fade,zombie.iso.IsoObject owner) {
-  Instance withFade(float amount){return new Instance(model,x,y,up,bounds,art,amount,owner);}
+ record Instance(int model,float x,float y,float up,Object bounds,Object art,float fade,zombie.iso.IsoObject owner,
+                 int indicator) {
+  Instance(int model,float x,float y,float up,Object bounds,Object art,float fade,zombie.iso.IsoObject owner){
+   this(model,x,y,up,bounds,art,fade,owner,0);
+  }
+  Instance withFade(float amount,boolean current){
+   return new Instance(model,x,y,up,bounds,art,amount,owner,current?indicator:0);
+  }
  }
  record Capture(java.util.List<Instance> instances,java.util.Map<zombie.iso.IsoObject,Float> furniture){}
 }''',

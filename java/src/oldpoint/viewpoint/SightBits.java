@@ -1,6 +1,7 @@
 package oldpoint.viewpoint;
 
 import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.lwjgl.BufferUtils;
@@ -14,7 +15,8 @@ import viewpoint.platform.GlProgram;
  */
 final class SightBits {
     private static final String NAME = "uOPVisionBits";
-    private static final Map<GlProgram, int[]> locations = new WeakHashMap<>();
+    private static final Map<GlProgram, Upload> uploads = new WeakHashMap<>();
+    private record Upload(int id, int links, int location, int[] bits) {}
     private static final IntBuffer buffer = BufferUtils.createIntBuffer(VisionSystem.SIGHT_SIZE * VisionSystem.SIGHT_SIZE / 32);
     private static boolean failed;
 
@@ -25,17 +27,23 @@ final class SightBits {
             return false;
         }
         try {
-            int[] cached = locations.get(program);
-            if (cached == null || cached[0] != program.id()) {
-                cached = new int[] {program.id(), GL20.glGetUniformLocation(program.id(), NAME + "[0]")};
-                locations.put(program, cached);
+            Upload cached = uploads.get(program);
+            int id = program.id();
+            int links = GlProgram.links();
+            if (cached == null || cached.id != id || cached.links != links) {
+                cached = new Upload(id, links, GL20.glGetUniformLocation(id, NAME + "[0]"), null);
+                uploads.put(program, cached);
             }
-            if (cached[1] < 0) {
+            if (cached.location < 0) {
                 return false;
+            }
+            if (Arrays.equals(cached.bits, sight.bits())) {
+                return true;
             }
             buffer.clear();
             buffer.put(sight.bits()).flip();
-            GL30.glUniform4uiv(cached[1], buffer);
+            GL30.glUniform4uiv(cached.location, buffer);
+            uploads.put(program, new Upload(id, links, cached.location, sight.bits()));
             return true;
         } catch (RuntimeException | LinkageError error) {
             failed = true;

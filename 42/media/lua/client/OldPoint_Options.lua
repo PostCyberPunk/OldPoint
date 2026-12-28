@@ -124,12 +124,12 @@ local hiddenWallOpacity = options:addSlider(
 )
 
 local treeClearing = options:addTickBox(
-    "treeClearing", textOrFallback("UI_OldPoint_TreeClearing", "Tree outlines in overhead view"), true
+    "treeClearing", textOrFallback("UI_OldPoint_TreeClearing", "Fade nearby trees"), true
 )
 local treeClearingRadius = options:addSlider(
-    "treeClearingRadiusExpanded", textOrFallback("UI_OldPoint_TreeClearingRadius", "Tree outline radius (tiles)"),
+    "treeClearingRadiusExpanded", textOrFallback("UI_OldPoint_TreeClearingRadius", "Tree fade radius (tiles)"),
     0, 36, 1, 10,
-    textOrFallback("UI_OldPoint_TreeClearingHelp", "Show folded trees and 3D trees as outlines within the same circle, centred one radius toward the camera. Radius 0 disables the effect.")
+    textOrFallback("UI_OldPoint_TreeClearingHelp", "On foot, the circle is centred on your character. Aiming extends the effect around your target. Driving extends it in the direction of travel. Set the radius to 0 to turn it off.")
 )
 local treeTransparency = options:addSlider(
     "treeTransparency", getText("UI_OldPoint_TreeTransparency"), 10, 100, 1, 100,

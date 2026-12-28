@@ -1,5 +1,7 @@
 package oldpoint.viewpoint;
 
+import java.util.List;
+
 /** Packs captured cutaway rules for the GPU, reusing data when geometry is unchanged. No GL calls. */
 final class OcclusionRules {
     private static final float STOREY = 2.4494896f;
@@ -9,45 +11,66 @@ final class OcclusionRules {
 
     static CutawayData.Data forSnapshot(OcclusionSnapshot snapshot) {
         if (packedState != snapshot) {
-            if (!sameRules(packedState, snapshot)) {
-                packedRules = packRules(snapshot);
+            boolean sameGeometry = packedState != null
+                    && samePrefix(packedState.walls(), snapshot.walls(), MAX_WALLS)
+                    && packedState.roofs().equals(snapshot.roofs());
+            if (!sameGeometry || !sameOtherRules(packedState, snapshot)) {
+                // Tree and opening fades change independently of the tile index.
+                float[] spatial = sameGeometry ? packedSpatial : spatialIndex(snapshot);
+                packedRules = packRules(snapshot, spatial);
+                packedSpatial = spatial;
             }
             packedState = snapshot;
+            snapshotVersion++;
         }
         return packedRules;
     }
 
     private static OcclusionSnapshot packedState;
     private static CutawayData.Data packedRules;
+    private static float[] packedSpatial;
+    private static long snapshotVersion;
 
-    private static boolean sameRules(OcclusionSnapshot a, OcclusionSnapshot b) {
-        if (a == null || packedRules == null) {
+    /** A fresh camera or tree origin needs new uniforms even if every buffer row is unchanged. */
+    static long snapshotVersion() {
+        return snapshotVersion;
+    }
+
+    private static boolean samePrefix(List<?> a, List<?> b, int limit) {
+        if (a == b) {
+            return true;
+        }
+        int count = Math.min(limit, a.size());
+        if (count != Math.min(limit, b.size())) {
             return false;
         }
-        var x = a.trees();
-        var y = b.trees();
-        return a.upperFloors().equals(b.upperFloors())
+        for (int i = 0; i < count; i++) {
+            if (!a.get(i).equals(b.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean sameOtherRules(OcclusionSnapshot a, OcclusionSnapshot b) {
+        return samePrefix(a.upperFloors(), b.upperFloors(), MAX_ROOMS)
                 && a.boundary().equals(b.boundary())
-                && a.walls().equals(b.walls())
-                && a.roofs().equals(b.roofs())
                 && a.openings().instances().equals(b.openings().instances())
                 && a.roomShades().equals(b.roomShades())
-                && x.x() == y.x()
-                && x.y() == y.y()
-                && x.width() == y.width()
-                && x.height() == y.height()
-                && x.floor() == y.floor()
-                && java.util.Arrays.equals(x.cells(), y.cells());
+                && java.util.Arrays.equals(a.trees().cells(), b.trees().cells());
     }
 
     private static void put(java.nio.FloatBuffer out, float x, float y, float z, float w) {
         out.put(x).put(y).put(z).put(w);
     }
 
-    private static CutawayData.Data packRules(OcclusionSnapshot s) {
-        int rooms = Math.min(MAX_ROOMS, s.upperFloors().size());
+    private static void putAtlasRect(java.nio.FloatBuffer out, float x, float y, float z, float w) {
+        put(out, CutawayData.atlasCode(x), CutawayData.atlasCode(y),
+                CutawayData.atlasCode(z), CutawayData.atlasCode(w));
+    }
+
+    private static float[] spatialIndex(OcclusionSnapshot s) {
         int walls = Math.min(s.walls().size(), MAX_WALLS);
-        int totalWalls = walls + s.roofs().size() * 2;
         SpatialRules index = new SpatialRules();
         for (int i = 0; i < walls; i++) {
             var w = s.walls().get(i).wall();
@@ -57,7 +80,13 @@ final class OcclusionRules {
             var r = s.roofs().get(i);
             index.roof(i, r.x(), r.y(), r.x2(), r.y2());
         }
-        float[] spatial = index.pack();
+        return index.pack();
+    }
+
+    private static CutawayData.Data packRules(OcclusionSnapshot s, float[] spatial) {
+        int rooms = Math.min(MAX_ROOMS, s.upperFloors().size());
+        int walls = Math.min(s.walls().size(), MAX_WALLS);
+        int totalWalls = walls + s.roofs().size() * 2;
         int rows =
                 s.openings().instances().size() * 4
                         + s.boundary().size()
@@ -75,8 +104,8 @@ final class OcclusionRules {
             var a = o.art();
             put(out, o.x(), o.y(), o.up(), o.model());
             put(out, b.x(), b.y(), b.z(), o.fade());
-            put(out, b.x2(), b.y2(), b.z2(), 0);
-            put(out, a.x(), a.y(), a.z(), a.w());
+            put(out, b.x2(), b.y2(), b.z2(), o.model() >= 0 ? o.indicator() : 0);
+            putAtlasRect(out, a.x(), a.y(), a.z(), a.w());
         }
         int occupiedOffset = out.position() / 4;
         for (var r : s.boundary()) {
@@ -103,10 +132,10 @@ final class OcclusionRules {
         }
         int roofOffset = out.position() / 4;
         for (var r : s.roofs()) {
-            put(out, r.r0(), r.r1(), r.r2(), r.r3());
+            putAtlasRect(out, r.r0(), r.r1(), r.r2(), r.r3());
         }
         int lookupOffset = out.position() / 4;
-        OpeningLookup.write(out, s.openings().instances());
+        var openingBounds = OpeningLookup.write(out, s.openings().instances());
         int treeOffset = out.position() / 4;
         out.put(s.trees().cells());
         while (out.position() % 4 != 0) {
@@ -115,8 +144,13 @@ final class OcclusionRules {
         int spatialOffset = out.position() / 4;
         out.put(spatial);
         int shadeOffset = out.position() / 4;
+        int minX = Integer.MAX_VALUE, minY = minX, maxX = Integer.MIN_VALUE, maxY = maxX;
         for (var shade : s.roomShades()) {
             var r = shade.rect();
+            minX = Math.min(minX, r.x());
+            minY = Math.min(minY, r.y());
+            maxX = Math.max(maxX, r.x() + r.width());
+            maxY = Math.max(maxY, r.y() + r.height());
             put(out, r.x(), r.y(), r.x() + r.width(), r.y() + r.height());
             put(out, shade.ratio(), 0, 0, 0);
         }
@@ -128,8 +162,10 @@ final class OcclusionRules {
                 roofOffset,
                 totalWalls,
                 lookupOffset,
+                openingBounds,
                 treeOffset,
                 spatialOffset,
-                shadeOffset);
+                shadeOffset,
+                s.roomShades().isEmpty() ? null : new Layout.Rect(minX, minY, maxX - minX, maxY - minY));
     }
 }

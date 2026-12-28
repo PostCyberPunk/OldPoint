@@ -202,6 +202,10 @@ final class Pointer {
 }
 final class VisionSystem {
     static void capture(Frame frame, IsoPlayer player) { CaptureRuntime.events.add("vision"); }
+    static void reset(Frame.Scene scene) {}
+}
+final class CaptureCost {
+    static void record(long treeNanos, long visionStart, long now) {}
 }
 '''
 }

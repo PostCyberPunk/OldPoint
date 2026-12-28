@@ -22,23 +22,39 @@ public final class CutawayData {
             int roofs,
             int wallCount,
             int lookup,
+            ObjectBounds openingBounds,
             int trees,
             int spatial,
-            int shades) {}
+            int shades,
+            Layout.Rect shadeBounds) {}
 
     private static int buffer, texture;
-    private static Object uploaded;
     private static Data uploadedData;
 
-    private static final class Samplers {
-        final int programId;
-        final Map<String, Integer> values = new HashMap<>();
-        final Map<String, Integer> locations = new HashMap<>();
-        final Map<String, String> names = new HashMap<>();
-        int unit = -1;
+    // MeshVertices and ShellArena store aRect as normalized unsigned shorts.
+    // Keep the exact 16-bit codes in RGBA32F so lookup and comparison agree.
+    static int atlasCode(float uv) {
+        return Math.round(Math.max(0f, Math.min(1f, uv)) * 65535f);
+    }
+
+    static final class Samplers {
+        private final int programId;
+        private final Map<String, Integer> values = new HashMap<>();
+        private final Map<String, Integer> locations = new HashMap<>();
+        private final Map<String, String> names = new HashMap<>();
+        private int unit = -1;
+        private long uniformVersion = -1;
 
         Samplers(int id) {
             programId = id;
+        }
+
+        boolean uniformsCurrent() {
+            return uniformVersion == OcclusionRules.snapshotVersion();
+        }
+
+        void uniformsApplied() {
+            uniformVersion = OcclusionRules.snapshotVersion();
         }
     }
 
@@ -48,20 +64,18 @@ public final class CutawayData {
 
     private CutawayData() {}
 
-    static void upload(Object key, Data data) {
-        ensure();
-        if (uploaded == key) {
-            return;
-        }
-        uploaded = key;
-        // Sampler assignment caching is independent of scene snapshots.
+    static void upload(Data data) {
         if (uploadedData == data) {
             return;
         }
+        ensure();
         int previous = GL11.glGetInteger(GL31.GL_TEXTURE_BUFFER);
         GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, buffer);
-        GL15.glBufferData(GL31.GL_TEXTURE_BUFFER, data.values, GL15.GL_STREAM_DRAW);
-        GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, previous);
+        try {
+            GL15.glBufferData(GL31.GL_TEXTURE_BUFFER, data.values, GL15.GL_STREAM_DRAW);
+        } finally {
+            GL15.glBindBuffer(GL31.GL_TEXTURE_BUFFER, previous);
+        }
         uploadedData = data;
     }
 
@@ -83,9 +97,9 @@ public final class CutawayData {
         GL13.glActiveTexture(active);
     }
 
-    static void bind(GlProgram program) {
+    static Samplers bind(GlProgram program) {
         if (!program.has("uOPData")) {
-            return;
+            return null;
         }
         ensure();
         Samplers cached = samplers.get(program);
@@ -116,13 +130,22 @@ public final class CutawayData {
         }
         int unit = cached.unit;
         int active = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
-        GL13.glActiveTexture(GL13.GL_TEXTURE0 + unit);
-        if (!previousBindings.containsKey(unit)) {
-            previousBindings.put(unit, GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER));
+        int target = GL13.GL_TEXTURE0 + unit;
+        if (active != target) {
+            GL13.glActiveTexture(target);
         }
-        GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, texture);
-        program.setInt("uOPData", unit);
-        GL13.glActiveTexture(active);
+        try {
+            if (!previousBindings.containsKey(unit)) {
+                previousBindings.put(unit, GL11.glGetInteger(GL31.GL_TEXTURE_BINDING_BUFFER));
+            }
+            GL11.glBindTexture(GL31.GL_TEXTURE_BUFFER, texture);
+            program.setInt("uOPData", unit);
+        } finally {
+            if (active != target) {
+                GL13.glActiveTexture(active);
+            }
+        }
+        return cached;
     }
 
     private static Samplers samplerLocations(GlProgram program) {
@@ -271,6 +294,7 @@ public final class CutawayData {
         vec4 opOpeningRoot(int i) { return texelFetch(uOPData,i*4); }
         vec4 opOpeningMin(int i) { return texelFetch(uOPData,i*4+1); }
         vec4 opOpeningMax(int i) { return texelFetch(uOPData,i*4+2); }
+        vec4 opAtlasCodes(vec4 rect) { return floor(clamp(rect,0.0,1.0)*65535.0+0.5); }
         vec4 opOpeningArt(int i) { return texelFetch(uOPData,i*4+3); }
         vec4 opOccupied(int i) { return texelFetch(uOPData,uOPOccupiedOffset+i); }
         vec4 opRoom(int i) { return texelFetch(uOPData,uOPRoomOffset+i); }

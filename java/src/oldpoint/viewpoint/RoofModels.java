@@ -1,6 +1,7 @@
 package oldpoint.viewpoint;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -46,22 +47,29 @@ public final class RoofModels {
         snapshots.remove(scene);
     }
 
-    private record Key(
-            Object cell, Object player, List<Layout.Rect> regions, int floor, int x, int y, int top, boolean outdoor) {}
-
-    private static Key request, completed;
+    private static RoofSelection request, completed;
     private static CaptureScan scan;
     private static Map<PackModel, Map<Chunk, Long>> pending;
+    private static ArrayList<RoofSelection.Source<PackModel>> sources;
+    private static List<RoofSelection.Source<PackModel>> completedSources = List.of();
+    private static Map<PackModel, Map<Chunk, Long>> retained;
     private static Map<PackModel, Map<Chunk, Long>> completedModels = Map.of();
     private static long completedAt;
 
     static void clear() {
         snapshots.clear();
         roofAssets.clear();
+        clearScan();
+    }
+
+    private static void clearScan() {
         request = null;
         completed = null;
         scan = null;
         pending = null;
+        sources = null;
+        completedSources = List.of();
+        retained = null;
         completedModels = Map.of();
         completedAt = 0;
     }
@@ -117,97 +125,85 @@ public final class RoofModels {
         return false;
     }
 
+    private static boolean selectedTile(RoofSelection key, int x, int y) {
+        if (!key.outdoor && Math.abs(x - key.x) <= NEARBY_RADIUS && Math.abs(y - key.y) <= NEARBY_RADIUS) {
+            return true;
+        }
+        return key.borders(x, y);
+    }
+
     static void capture(
-            Frame frame, IsoGameCharacter player, List<Layout.Rect> regions, OutdoorCutaway.Selection outdoor) {
-        if (StairView.square(player) == null || regions.isEmpty()) {
+            Frame frame,
+            IsoGameCharacter player,
+            List<Layout.Rect> regions,
+            int top,
+            OutdoorCutaway.Selection outdoor) {
+        var current = StairView.square(player);
+        if (current == null || regions.isEmpty()) {
             reset(frame.scene);
-            request = null;
-            scan = null;
-            pending = null;
+            clearScan();
             return;
         }
         int cx = (int) Math.floor(player.getX()), cy = (int) Math.floor(player.getY());
         int floor = StairView.floor(player);
         long captured = System.nanoTime();
         var cell = IsoWorld.instance.getCell();
-        int top = floor + 1;
-        for (int i = 0; i < frame.scene.meshCount; i++) {
-            top = Math.max(top, frame.scene.meshes[i].level);
-        }
-        Key key = new Key(cell, player, List.copyOf(regions), floor, cx, cy, top, outdoor != null);
-        if (key.equals(completed) && captured - completedAt < 250_000_000L) {
+        var key = RoofSelection.of(cell, player, current, cx, cy, floor, top, regions, outdoor);
+        if (captured - completedAt < 250_000_000L && key.matches(completed, 0)) {
             publish(frame, key, completedModels, completedAt);
             return;
         }
-        boolean continuing = request != null
-                && request.cell == key.cell && request.player == key.player
-                && request.floor == key.floor && request.top == key.top
-                && request.outdoor == key.outdoor && request.regions.equals(key.regions)
-                && Math.abs(request.x - cx) <= 4 && Math.abs(request.y - cy) <= 4;
-        if (!continuing) {
-            int scanMinX = cx - 12, scanMaxX = cx + 12, scanMinY = cy - 12, scanMaxY = cy + 12;
-            for (var r : regions) {
-                scanMinX = Math.min(scanMinX, r.x() - 2);
-                scanMaxX = Math.max(scanMaxX, r.x() + r.width() + 1);
-                scanMinY = Math.min(scanMinY, r.y() - 2);
-                scanMaxY = Math.max(scanMaxY, r.y() + r.height() + 1);
-            }
-            scanMinX = Math.max(cx - 48, scanMinX);
-            scanMaxX = Math.min(cx + 48, scanMaxX);
-            scanMinY = Math.max(cy - 48, scanMinY);
-            scanMaxY = Math.min(cy + 48, scanMaxY);
-            scan = new CaptureScan(scanMinX, scanMaxX, scanMinY, scanMaxY, floor - 1, Math.min(31, top));
+        if (!key.matches(request, 4)) {
+            boolean eavesOnly = outdoor != null && outdoor.filtersRoofs() && outdoor.buildings().isEmpty();
+            scan = key.scan(eavesOnly, eavesOnly ? 0 : 2);
             pending = new HashMap<>();
+            sources = new ArrayList<>();
+            retained = null;
             request = key;
+        } else if (!key.outdoor) {
+            // Match RoofEdges: both the indoor selection and its completed cache use the scan's starting tile.
+            key = request;
         }
         Map<PackModel, Map<Chunk, Long>> models = pending;
+        float[] placed = null;
         scan.begin();
         while (scan.next()) {
             int x = scan.x, y = scan.y, z = scan.z;
-            boolean nearby = Math.abs(x - cx) <= NEARBY_RADIUS && Math.abs(y - cy) <= NEARBY_RADIUS;
-            boolean selected = outdoor == null && nearby;
-            for (var r : regions) {
-                if (x >= r.x() - 1 && y >= r.y() - 1 && x < r.x() + r.width() + 1 && y < r.y() + r.height() + 1) {
-                    selected = true;
-                    break;
-                }
-            }
             var square = cell.getGridSquare(x, y, z);
             if (square == null) {
                 continue;
             }
-            if (outdoor != null && !outdoor.buildings().isEmpty() && !outdoor.roofOwner(square, x, y)) {
+            if (outdoor != null && outdoor.filtersRoofs() && !outdoor.roofOwner(square, x, y)) {
                 continue;
             }
             Object objects = SquareObjects.of(square);
+            boolean tested = false;
+            boolean selected = false;
             for (int i = scan.objectIndex, count = SquareObjects.size(objects); i < count; i++) {
                 if (!scan.allowObject(i)) {
                     break;
                 }
                 var object = SquareObjects.get(objects, i);
                 var sprite = object.getSprite();
-                if (sprite == null) {
+                // RoofEdges matches trim per instance, even when another roof shares its anchor.
+                if (sprite == null || RoofAccents.name(sprite.name)) {
                     continue;
                 }
                 if (sprite.getType() != null && sprite.getType().name().startsWith("stairs")
                         || sprite.getProperties().has(zombie.iso.SpriteDetails.IsoFlagType.attachtostairs)) {
                     continue;
                 }
-                String name = sprite.name == null ? "" : sprite.name.toLowerCase(java.util.Locale.ROOT);
-                boolean marker = name.startsWith("tilefix_markers_");
                 var bind = ModelPacks.bind(sprite);
                 if (bind == null || bind.model.state() != PackModel.RESIDENT) {
                     continue;
                 }
                 boolean roof = roofObject(object, sprite, bind);
-                if (!roof && !marker) {
-                    continue;
-                }
-                if (!roof
-                        && marker
-                        && object.hasModData()
-                        && object.getModData().rawget("tilefixFrom") instanceof String) {
-                    continue;
+                if (!roof) {
+                    String prefix = "tilefix_markers_";
+                    if (sprite.name == null || !sprite.name.regionMatches(true, 0, prefix, 0, prefix.length())
+                            || object.hasModData() && object.getModData().rawget("tilefixFrom") instanceof String) {
+                        continue;
+                    }
                 }
                 // Never hide a complete packed roof that lies at/below the
                 // player's walking floor. Read existing bounds; do not build.
@@ -226,19 +222,26 @@ public final class RoofModels {
                 }
                 // An eave can be anchored outside the room while its mesh
                 // projects into the selected room. Use its actual footprint.
+                if (!tested) {
+                    selected = selectedTile(key, x, y);
+                    tested = true;
+                }
                 if (!selected) {
                     if (bounds == null || bounds.length < 6) {
                         continue;
                     }
                     float minX = Float.POSITIVE_INFINITY, minY = minX;
                     float maxX = Float.NEGATIVE_INFINITY, maxY = maxX;
-                    float[] placed = new float[3];
+                    if (placed == null) {
+                        placed = new float[3];
+                    }
+                    var turns = PackBind.turns(sprite);
                     for (int corner = 0; corner < 8; corner++) {
                         bind.place(
                                 bounds[(corner & 1) == 0 ? 0 : 3],
                                 bounds[(corner & 2) == 0 ? 1 : 4],
                                 bounds[(corner & 4) == 0 ? 2 : 5],
-                                PackBind.turns(sprite),
+                                turns,
                                 placed);
                         float px = x + 0.5f + bind.x - placed[0], py = y + 0.5f + bind.y - placed[2];
                         minX = Math.min(minX, px);
@@ -261,43 +264,57 @@ public final class RoofModels {
                 if (!roof && z <= floor) {
                     continue;
                 }
-                Chunk chunk = new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), z);
-                long bit = 1L << (Math.floorMod(y, 8) * 8 + Math.floorMod(x, 8));
-                models.computeIfAbsent(bind.model, k -> new HashMap<>()).merge(chunk, bit, (a, b) -> a | b);
+                var source = request.source(square, x, y, z, bind.model);
+                sources.add(source);
+                add(models, source);
             }
         }
         scan.finish();
-        boolean done = scan.done();
-        // The scan budget often spans several frames. Keep the last complete
-        // mask while the player crosses tiles instead of exposing partial
-        // roof masks and flashing whole packed roof sections back into view.
-        if (!done && completed != null
-                && completed.cell == key.cell && completed.player == key.player
-                && completed.floor == key.floor && completed.top == key.top
-                && completed.outdoor == key.outdoor && completed.regions.equals(key.regions)
-                && Math.abs(completed.x - cx) <= 4 && Math.abs(completed.y - cy) <= 4) {
-            publish(frame, key, completedModels, captured);
+        if (!scan.done()) {
+            if (retained == null) {
+                retained = request.covers(completed)
+                        ? completedModels : retain(request, completed, completedSources);
+            }
+            publish(frame, key, retained, captured);
             return;
         }
-        if (!done) {
-            publish(frame, key, Map.of(), captured);
-            return;
-        }
-        Map<PackModel, Map<Chunk, Long>> frozen = new HashMap<>();
-        models.forEach((model, masks) -> frozen.put(model, Map.copyOf(masks)));
-        Map<PackModel, Map<Chunk, Long>> result = Map.copyOf(frozen);
-        if (done) {
-            completed = key;
-            completedModels = result;
-            completedAt = System.nanoTime();
-            request = null;
-            scan = null;
-            pending = null;
-        }
-        publish(frame, key, result, captured);
+        completed = key;
+        completedModels = freeze(models);
+        completedSources = sources;
+        completedAt = System.nanoTime();
+        request = null;
+        scan = null;
+        pending = null;
+        sources = null;
+        retained = null;
+        publish(frame, key, completedModels, captured);
     }
 
-    private static void publish(Frame frame, Key key, Map<PackModel, Map<Chunk, Long>> models, long time) {
+    private static <T> void add(Map<T, Map<Chunk, Long>> models, RoofSelection.Source<T> source) {
+        int x = source.x(), y = source.y();
+        Chunk chunk = new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), source.z());
+        long bit = 1L << (Math.floorMod(y, 8) * 8 + Math.floorMod(x, 8));
+        models.computeIfAbsent(source.value(), k -> new HashMap<>()).merge(chunk, bit, (a, b) -> a | b);
+    }
+
+    static <T> Map<T, Map<Chunk, Long>> retain(
+            RoofSelection next, RoofSelection old, List<RoofSelection.Source<T>> previous) {
+        Map<T, Map<Chunk, Long>> models = new HashMap<>();
+        for (var source : previous) {
+            if (next.retains(old, source)) {
+                add(models, source);
+            }
+        }
+        return freeze(models);
+    }
+
+    private static <T> Map<T, Map<Chunk, Long>> freeze(Map<T, Map<Chunk, Long>> models) {
+        Map<T, Map<Chunk, Long>> frozen = new HashMap<>();
+        models.forEach((model, masks) -> frozen.put(model, Map.copyOf(masks)));
+        return Map.copyOf(frozen);
+    }
+
+    private static void publish(Frame frame, RoofSelection key, Map<PackModel, Map<Chunk, Long>> models, long time) {
         snapshots.put(
                 frame.scene, new State(models, time, key.regions.hashCode(), key.floor, key.x, key.y, key.outdoor));
     }
@@ -306,13 +323,12 @@ public final class RoofModels {
         drawing.remove();
         // Default shadow shaders lack uOPInterior; Iris shadow draws set it to
         // zero. Retain roof shadow casters to avoid changing room illumination.
-        if (!CameraDrawing.drawTopDown()
-                || !program.has("uOPInterior")
-                || GL20.glGetUniformi(program.id(), program.location("uOPInterior")) == 0) {
+        if (!CameraDrawing.drawTopDown() || !program.has("uOPInterior")) {
             return;
         }
         State state = snapshots.get(scene);
-        if (state != null && !state.models.isEmpty()) {
+        if (state != null && !state.models.isEmpty()
+                && GL20.glGetUniformi(program.id(), program.location("uOPInterior")) != 0) {
             drawing.set(new Drawing(scene, state));
         }
     }

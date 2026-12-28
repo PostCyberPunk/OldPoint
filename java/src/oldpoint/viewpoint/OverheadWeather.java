@@ -24,28 +24,23 @@ public final class OverheadWeather {
     private static int veilProgram, veilLocation = -1, veilPlayer = -1, bankProgram, bankLocation = -1, bankPlayer = -1;
     private static boolean reportedFog, reportedVeil, reportedBank;
     /**
-     * Overhead view cuts the ceilings away, but Viewpoint still draws each lamp's air halo, so a ceiling light leaves
-     * a glow floating in mid-air. In overhead view an elevated indoor lamp loses its halo when no solid surface lies
-     * just below it; floor lamps and TVs have their own model there and keep the halo. The test samples points
-     * straight under the lamp, so the result does not change with the camera angle.
+     * VP 0.1.7.2 places virtual room lights at the room rectangle centre, 2.1 units above its floor.
+     * LampFixture.MIDDLE has the same height and sits at the tile centre. These coordinates do not depend
+     * on the picture currently behind a cutaway wall. A dithered attachment or subpixel jitter in uDepth
+     * must never switch a whole halo on and off. This affects air scattering only, not surface lighting.
      */
     private static final String HALO_SKIP =
             "if (planIndoorsAt(uLightPos[i].xyz) && !planInteriorAt(uLightPos[i].xyz)) continue;";
     private static final String FLOATING_LAMP =
             """
-        // oldPointFloatingLamp: overhead view, indoor lamp high above its floor with nothing solid right below it.
-        bool oldPointSolidNear(vec3 at) {
-          vec4 clip = inverse(uInvViewProjection) * vec4(at, 1.0);
-          if (clip.w <= 0.0) return false;
-          vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
-          if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) return false;
-          float surface = texture(uDepth, uv).r;
-          return surface < 1.0 && distance(scenePos(uv, surface), at) < 0.35;
-        }
         bool oldPointFloatingLamp(vec3 lamp) {
-          if (uOPWeatherActive < 0.5 || !planIndoorsAt(lamp)) return false;
-          if (planHeightAt(lamp) - float(planLevelAt(lamp)) * SQRT6 < 0.6 * SQRT6) return false;
-          return !oldPointSolidNear(lamp - vec3(0.0, 0.2, 0.0)) && !oldPointSolidNear(lamp - vec3(0.0, 0.5, 0.0));
+          if (uOPWeatherActive < 0.5) return false;
+          // Rectangle centres fall on the half-tile grid. Wall fixtures are offset from that grid.
+          vec2 twice = 2.0 * (uSceneOrigin.xz + lamp.xz);
+          if (any(greaterThan(abs(twice - round(twice)), vec2(0.02)))) return false;
+          float h = planHeightAt(lamp);
+          float rise = h - floor(h / SQRT6 + 1.0e-4) * SQRT6;
+          return abs(rise - 2.1) < 0.035 && planIndoorsAt(lamp);
         }
         """;
 
@@ -190,6 +185,8 @@ public final class OverheadWeather {
         if (packDistance && !source.contains("oldPointEye(")) {
             // Default/Somber packs: their own distance fog and ground mist are traced from the camera.
             // Start them on the plane through the player, like the air passes; keep fog range measured from the player.
+            // mistOpen reads a room and storey. The ray start crosses storeys with screen Y, even on a flat floor.
+            String mistGate = "mistOpen(uOPWeatherActive > 0.5 ? uOPWeatherPlayer : uEye, pos)";
             source =
                     swap(
                             path,
@@ -219,7 +216,7 @@ public final class OverheadWeather {
                                     + " / max(uOPWeatherActive > 0.5 ? distance(pos, uEye) : d, 1.0e-4);\n"
                                     + "  float air = dot(airThrough(opD), vec3(0.2126, 0.7152, 0.0722));\n"
                                     + "  float mist = exp(-mistDepth(mistHeight(opEye.y), view.y, opD)"
-                                    + " * mistOpen(opEye, pos));");
+                                    + " * " + mistGate + ");");
             source =
                     swap(
                             path,
@@ -234,7 +231,7 @@ public final class OverheadWeather {
                                     + "  }\n"
                                     + "  float h0 = mistHeight(opEye.y);\n"
                                     + "  vec3 air = airThrough(d);\n"
-                                    + "  float mist = exp(-mistDepth(h0, view.y, d) * mistOpen(opEye, pos));");
+                                    + "  float mist = exp(-mistDepth(h0, view.y, d) * " + mistGate + ");");
             source =
                     swap(
                             path,

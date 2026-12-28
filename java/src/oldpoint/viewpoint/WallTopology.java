@@ -9,6 +9,7 @@ import java.util.function.Predicate;
 import oldpoint.viewpoint.OcclusionSnapshot.Fading;
 import oldpoint.viewpoint.OcclusionSnapshot.Wall;
 import zombie.iso.IsoCell;
+import zombie.iso.IsoGridSquare;
 import zombie.iso.SpriteDetails.IsoFlagType;
 
 /** Captures physical wall/group inputs without changing projection-based selection. */
@@ -103,14 +104,14 @@ final class WallTopology {
 
     private static boolean capable(IsoCell cell, OcclusionSnapshot.Wall w) {
         var square = cell == null ? null : cell.getGridSquare(w.x(), w.y(), w.floor());
-        if (square == null) {
-            return false;
-        }
+        return square != null && capable(square, w.kind() == 1);
+    }
+
+    static boolean capable(IsoGridSquare square, boolean north) {
         var p = square.getProperties();
         if (p.has(IsoFlagType.WallSE)) {
             return false;
         }
-        boolean north = w.kind() == 1;
         boolean window = p.has(north ? IsoFlagType.WindowN : IsoFlagType.WindowW);
         boolean wallLike =
                 (square.getWall(north) != null || window)
