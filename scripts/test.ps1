@@ -40,9 +40,11 @@ function Invoke-JavaTest {
 # Compile only the suites being run, into one isolated test output directory.
 $tests = @()
 if ($selected -contains 'Hooks') {
+    $tests += 'TreeSelectionTest', 'GrassBudgetTest', 'RoomReadTest', 'TileMeshBoundsTest', 'TileVisibilityTest'
     $tests += 'RoomMemoryTest', 'SettingsSyncTest', 'HookInliningTest', 'CameraBlendTest', 'WindowSurfaceTest', 'ProjectionDepthTest', 'SquareObjectsTest', 'VisionHeadingTest', 'ControllerMenuLuaTest', 'GamepadMotionTest'
 }
-if ($selected -contains 'Occlusion') { $tests += 'OcclusionRulesTest', 'CutawayGeometryTest', 'CutawayProjectionTest' }
+$occlusionTests = 'OcclusionRulesTest', 'CutawayGeometryTest', 'CutawayProjectionTest', 'OcclusionPerfTest', 'RoofEdgeBoundsTest', 'RoofAccentsTest', 'StairOcclusionTest'
+if ($selected -contains 'Occlusion') { $tests += $occlusionTests }
 if ($selected -contains 'Reference') { $tests += 'NativeWallContour', 'NativeWallContourTest', 'CutawayProjectionTest' }
 $testOut = Join-Path $repo 'java\build\suite-tests'
 if ($tests.Count -gt 0) {
@@ -58,21 +60,23 @@ if ($selected -contains 'Camera') {
     }
 }
 if ($selected -contains 'Occlusion') {
-    foreach ($runner in @('run_cutaway_tests.py', 'run_object_fade_tests.py')) {
-        Invoke-PythonTest "java\tests\$runner" @('--jdk', $Jdk)
-    }
+    Invoke-PythonTest 'java\tests\run_cutaway_tests.py' @('--jdk', $Jdk, '--viewpoint', $Viewpoint)
+    Invoke-PythonTest 'java\tests\run_object_fade_tests.py' @('--jdk', $Jdk)
     $media = Join-Path (Split-Path -Parent $Game) 'media'
     $tiles = Join-Path $media 'tile_definitions\newtiledefinitions.tiles'
     if (-not (Test-Path -LiteralPath $tiles)) {
         $tiles = Join-Path $media 'newtiledefinitions.tiles'
     }
     Invoke-PythonTest 'java\tests\run_opening_tests.py' @('--jdk', $Jdk, '--tiles', $tiles)
-    foreach ($test in @('OcclusionRulesTest', 'CutawayGeometryTest', 'CutawayProjectionTest')) {
+    foreach ($test in $occlusionTests) {
         Invoke-JavaTest $test
     }
 }
 if ($selected -contains 'Hooks') {
     Invoke-JavaTest 'RoomMemoryTest'
+    Invoke-JavaTest 'RoomReadTest'
+    Invoke-JavaTest 'TileMeshBoundsTest'
+    Invoke-JavaTest 'TileVisibilityTest'
     Invoke-JavaTest 'HookInliningTest'
     & $java -cp "$testOut;$jar;$Game;$ZombieBuddy" oldpoint.viewpoint.SettingsSyncTest
     if ($LASTEXITCODE -ne 0) { throw 'SettingsSyncTest failed' }
@@ -85,6 +89,10 @@ if ($selected -contains 'Hooks') {
         )
     }
     Invoke-JavaTest 'ProjectionDepthTest'
+    Invoke-JavaTest 'TreeSelectionTest'
+    Invoke-JavaTest 'GrassBudgetTest'
+    & $java '-Doldpoint.nativeGrass=true' -cp "$testOut;$classpath" 'oldpoint.viewpoint.GrassBudgetTest'
+    if ($LASTEXITCODE -ne 0) { throw 'Native grass bypass test failed' }
     Invoke-JavaTest 'SquareObjectsTest'
     Invoke-JavaTest 'GamepadMotionTest'
     Invoke-JavaTest 'ControllerMenuLuaTest' @(

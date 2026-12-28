@@ -39,6 +39,7 @@ final class ObjectFade {
         }
         IdentityHashMap<IsoObject, List<OpeningFade.Instance>> current = new IdentityHashMap<>();
         ArrayList<OpeningFade.Instance> result = new ArrayList<>();
+        ArrayList<OpeningFade.Instance> indicators = null;
         for (var instance : targets.instances()) {
             var owner = instance.owner();
             if (owner == null) {
@@ -47,6 +48,12 @@ final class ObjectFade {
                 continue;
             }
             current.computeIfAbsent(owner, key -> new ArrayList<>()).add(instance);
+            if (instance.indicator() != 0) {
+                if (indicators == null) {
+                    indicators = new ArrayList<>();
+                }
+                indicators.add(instance);
+            }
             float fade = owner.getContainerCount() > 0 ? Math.min(instance.fade(), 0.5f) : instance.fade();
             wanted.merge(owner, 1f - fade, Math::min);
         }
@@ -66,7 +73,15 @@ final class ObjectFade {
             // Keep the last source bindings during recovery, even after the
             // object disappears from the cached set of occlusion targets.
             for (var source : sources.getOrDefault(entry.getKey(), List.of())) {
-                result.add(source.withFade(amount));
+                result.add(source.withFade(amount, source.indicator() == 0 || current.containsKey(entry.getKey())));
+            }
+        }
+        // Fully opaque owners have no opacity clock. Others already carry the indicator on their faded binding.
+        if (indicators != null) {
+            for (var indicator : indicators) {
+                if (!visible.containsKey(indicator.owner())) {
+                    result.add(indicator);
+                }
             }
         }
         sources.keySet().removeIf(object -> !visible.containsKey(object));

@@ -6,6 +6,8 @@ Different rendering representations of one object share opacity and progression.
 
 Fully black rooms suppress furniture and loose items before normal opacity rules. Rigid models use the captured square. Sprite and pack shaders check the object root and visible surface. The attachment scan includes black rooms even when a wall stays intact. Paintings, newspaper clippings and notices receive separate hidden bindings so overlays do not hide their supporting wall. Visibility changes invalidate the attachment cache.
 
+Outdoors, an independent door frame on a selected wall next to a fully black room is hidden on its own. The sheet, orientation and frame type must match. Structural door walls, actual doors and windows keep their own rules.
+
 The same `IsoObject`'s body, overlay, attached parts, model-pack and sprite fallback representations, and standalone rigid-model submeshes consume one opacity advanced at capture time. More models or draws do not accelerate the transition, and standalone models do not recompute their own targets during drawing.
 
 | Free-camera occlusion | Target opacity |
@@ -22,6 +24,9 @@ Opacity levels follow native values, but the existing free-camera geometry predi
 ## Implementation
 
 - `OpeningFade.capture` caches geometry targets and associates representations needing whole-object fading with their owner; it keeps other representations of the same object so they change together.
+- `SwitchIndicator` reads the native overlay decision during the existing attachment scan. The built-in G-buffer marks the lower faceplate on VP Extra `lighting_indoor_01` variants 0, 1, 4 and 5 with the overlay colour and glow material. The packed opening maximum's fourth component stores the indicator independently of opacity. Opaque switches retain this binding while illuminated. A fading object leaving capture cannot retain a stale light.
+- On Living Props `lp_sw_base_g1_S` and `lp_sw_base_g2_S` panels (tiles 0–7), the same power, visibility and room light checks control the red lens. The binding rotation locates the lens. An existing Living Props switch overlay takes precedence. OldPoint checks the pack’s LED disable marker in mod storage and the Lua cache once on first use.
+- `StairOcclusion` appends independent tile and packed-model bindings after object opacity, even without selected rooms. It approximates each native north or west section with four treads. A section intersecting the camera path to the upper body receives 70% fade. The test covers at most five tiles per horizontal axis at the player's level and skips players on the walk surface. Posts and rails keep their normal treatment.
 - `ObjectFade.capture` runs on every `Interior.capture`, even when geometry is cached. It combines the strongest target per object and shares the resulting value across representations.
 - Once a target disappears, previous source bindings remain until full opacity returns. Scene, player, or floor changes clear old state; published frame snapshots are not mutated by subsequent updates.
 - `OpeningModels` reads snapshot opacity for all rigid submeshes. `OcclusionShaders` uses Viewpoint's `fadeNoise()` and `noise >= opacity` convention, without whole-object alpha blending.
@@ -42,6 +47,8 @@ Wall contours still switch directly and structural roof/upper-floor culling rema
 
 全黑房间内的家具与散落物品按所属格和表面位置隐藏，保留结构墙面和地板。即使墙面没有被切开，挂画、报纸和告示也会单独隐藏。房间可见性变化时重新计算墙饰。
 
+在室外，已选墙面任一侧紧邻全黑房间时，单独隐藏匹配图集、方向和类型的独立门框。结构门墙、真实门窗仍按各自的规则处理。
+
 同一个 `IsoObject` 的主体、overlay、attached parts、模型包和贴图回退表示，以及独立刚体模型子网格，读取一份捕获时推进的对象透明度。模型数量和绘制次数不会加快变化速度。独立模型不再在绘制时重新计算一套目标。
 
 | 自由相机遮挡判定命中 | 目标不透明度 |
@@ -58,6 +65,9 @@ Wall contours still switch directly and structural roof/upper-floor culling rema
 ## 实现
 
 - `OpeningFade.capture` 仍缓存几何目标，给需要整体消隐的每个表示记录所属对象。保留同对象中不单独遮挡角色的其他表示，以便整个对象统一变化。
+- `SwitchIndicator` 在现有墙面附件扫描内读取原版亮灯判定。VP 内置延迟渲染在 VP Extra 的 `lighting_indoor_01` 第 0、1、4、5 号开关面板下部使用原版指示色和发光材质。开口上界的第四分量保存指示灯状态。完全不透明的开关仍可亮灯，退出捕获的对象恢复显示时清除旧灯光。
+- Living Props 的 `lp_sw_base_g1_S` 和 `lp_sw_base_g2_S` 面板（图块 0–7）也按原版供电、可见性和房间灯状态决定红灯是否亮起，灯片位置随模型旋转。优先保留 Living Props 已有的开关叠图。首次使用时检查模组存储目录和 Lua 缓存中的禁用指示灯标记。
+- `StairOcclusion` 在对象透明度处理之后加入踏板的图块及模型绑定，不依赖房间选区。北向和西向原生楼梯每段按四级踏板近似，挡住相机到人物上半身视线的段落淡化 70%。扫描沿角色同层的视线在每个水平轴向最多延伸五格，玩家正踩在踏板上时跳过。扶手和立柱保持原有规则。
 - `ObjectFade.capture` 在 `Interior.capture` 中每次运行；即使几何目标仍来自缓存，透明度也会推进。按对象合并最强目标，再让全部表示共享当前值。
 - 目标消失后保留上一组源绑定，直至该对象恢复完全不透明后移除，避免退出遮挡时突然恢复。场景、玩家或楼层上下文切换会清掉旧状态，已发布帧快照不被后续推进修改。
 - `OpeningModels` 只读取快照中的对象值，写给该对象的全部刚体子网格。

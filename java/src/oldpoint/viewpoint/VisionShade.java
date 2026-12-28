@@ -19,8 +19,8 @@ public final class VisionShade {
             """
         uniform float uOPVisionMode;
         uniform float uOPVisionStrength;
-        uniform vec3 uOPVisionCentre;
-        uniform vec2 uOPVisionHeading;
+        uniform vec3 uOPVisionCone; // render xz, half angle
+        uniform vec4 uOPVisionAxis; // direction, inner and outer cosine thresholds
         uniform uvec4 uOPVisionBits[32];
         uniform vec4 uOPVisionGrid;
         uniform vec3 uOPVisionOrigin;
@@ -30,17 +30,14 @@ public final class VisionShade {
           uint word = uOPVisionBits[i >> 7][(i >> 5) & 3];
           return float((word >> uint(i & 31)) & 1u);
         }
-        float oldPointHidden(vec3 p) {
+        float oldPointHidden(vec3 p, vec2 local, float radius) {
           if (uOPVisionGrid.z <= 0.0) return 0.0;
           // Back to game squares: render x and z are negated game x and y, storeys SQRT6 apart.
           vec2 game = -(p.xz + uOPVisionOrigin.xz);
           float level = floor((p.y + uOPVisionOrigin.y) / 2.4494896 + 0.02);
           if (abs(level - uOPVisionGrid.w) > 0.5) return 0.0;
-          vec2 player = -(uOPVisionCentre.xz + uOPVisionOrigin.xz);
-          vec2 toward = player - game;
-          float far = length(toward);
           // Step a little toward the player so a wall's face reads the square in front of it.
-          if (far > 0.001) game += toward / far * min(0.35, far);
+          if (radius > 0.001) game -= local * (min(0.35, radius) / radius);
           // Blend the four nearest squares' centres for soft edges.
           vec2 g = game - uOPVisionGrid.xy - 0.5;
           vec2 b = floor(g);
@@ -51,17 +48,19 @@ public final class VisionShade {
               f.y);
           return 1.0 - seen;
         }
-        float oldPointOutsideView(vec3 p) {
-          vec2 local = -(p - uOPVisionCentre).xz;
-          float radius = length(local);
-          // Vanilla keeps the squares right around the player in view.
-          float near = 1.0 - smoothstep(0.9, 1.7, radius);
-          float angle = atan(local.y, local.x) - uOPVisionHeading.x;
-          angle = abs(atan(sin(angle), cos(angle)));
-          float soft = 0.14;
-          float outside = smoothstep(uOPVisionHeading.y - soft, uOPVisionHeading.y + soft, angle);
-          if (uOPVisionHeading.y >= 3.1) outside = 0.0;
-          return outside * (1.0 - near);
+        float oldPointOutsideView(vec2 local, float radius) {
+          if (radius <= 0.9 || uOPVisionCone.z >= 3.1) return 0.0;
+          // Only the feathered edge needs an angle. The dot product also handles the +/- pi seam.
+          float facing = clamp(dot(local, uOPVisionAxis.xy) / radius, -1.0, 1.0);
+          if (facing >= uOPVisionAxis.z) return 0.0;
+          float outside = 1.0;
+          if (facing > uOPVisionAxis.w) {
+            // A direction near pi loses precision with acos, especially in a wide cone.
+            float side = abs(dot(local, vec2(-uOPVisionAxis.y, uOPVisionAxis.x))) / radius;
+            float angle = facing == 0.0 ? 1.57079633 : atan(side, facing);
+            outside = smoothstep(uOPVisionCone.z - 0.14, uOPVisionCone.z + 0.14, angle);
+          }
+          return outside * smoothstep(0.9, 1.7, radius);
         }
         void main() {
           oldPointLightMain();
@@ -69,7 +68,11 @@ public final class VisionShade {
           float opDepth = texture(uDepth, vUv).r;
           if (opDepth >= 0.9999999) return;
           vec3 opPos = scenePos(vUv, opDepth);
-          float o = max(oldPointOutsideView(opPos), oldPointHidden(opPos)) * uOPVisionStrength;
+          vec2 opLocal = uOPVisionCone.xy - opPos.xz;
+          float opRadius = length(opLocal);
+          float o = oldPointOutsideView(opLocal, opRadius);
+          if (o < 1.0) o = max(o, oldPointHidden(opPos, opLocal, opRadius));
+          o *= uOPVisionStrength;
           if (o <= 0.0) return;
           vec3 c = fragColor.rgb;
           if (uOPVisionMode < 1.5) {
@@ -85,13 +88,18 @@ public final class VisionShade {
     private static volatile int mode = OFF;
     private static volatile float strength = 0.7f;
     private static Field frameField;
-    private static boolean failed, reported;
+    private static volatile boolean failed;
+    private static boolean reported;
 
     private VisionShade() {}
 
     public static void configure(int value, double percent) {
         mode = Math.max(OFF, Math.min(GRADE, value));
         strength = (float) Math.max(0, Math.min(1, percent / 100.0));
+    }
+
+    static boolean needsSight() {
+        return mode != OFF && strength > 0 && !failed;
     }
 
     /** Wrap each light pass (base and shader packs) so the shading runs after its own output. */
@@ -118,7 +126,7 @@ public final class VisionShade {
         if (!program.has(MODE)) {
             return;
         }
-        SceneData scene = failed || mode == OFF ? null : scene();
+        SceneData scene = needsSight() ? scene() : null;
         VisionSystem.Visual v = scene == null ? null : VisionSystem.visual(scene);
         if (v == null) {
             program.set(MODE, 0f);
@@ -126,12 +134,15 @@ public final class VisionShade {
         }
         program.set(MODE, (float) mode);
         program.set("uOPVisionStrength", strength);
+        float half = (float) Math.toRadians(v.degrees()) * 0.5f;
+        program.set("uOPVisionCone", (float) (-v.x() - scene.originX), (float) (-v.y() - scene.originZ), half);
+        // Wide cones can have a feather that extends past pi. No direction is fully outside in that case.
         program.set(
-                "uOPVisionCentre",
-                (float) (-v.x() - scene.originX),
-                (float) (v.z() * 2.4494896 - scene.originY),
-                (float) (-v.y() - scene.originZ));
-        program.set("uOPVisionHeading", v.shadeHeading(), (float) Math.toRadians(v.degrees()) * 0.5f);
+                "uOPVisionAxis",
+                (float) Math.cos(v.shadeHeading()),
+                (float) Math.sin(v.shadeHeading()),
+                (float) Math.cos(half - 0.14f),
+                half + 0.14f > Math.PI ? -2f : (float) Math.cos(half + 0.14f));
         program.set("uOPVisionOrigin", (float) scene.originX, (float) scene.originY, (float) scene.originZ);
         VisionSystem.LineOfSight sight = VisionSystem.sight(scene);
         if (sight == null || !SightBits.set(program, sight)) {

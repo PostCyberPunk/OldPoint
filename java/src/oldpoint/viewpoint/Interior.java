@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import oldpoint.viewpoint.OcclusionSnapshot.Fading;
 import oldpoint.viewpoint.OcclusionSnapshot.Wall;
@@ -56,8 +57,16 @@ public final class Interior {
     }
 
     public static void reset(SceneData scene) {
+        // A physical camera can borrow the view while the overhead toggle stays on. Queries without
+        // a scene follow this capture, while previously published scenes can still be drawing.
+        latest = null;
         snapshots.remove(scene);
         RoofModels.reset(scene);
+    }
+
+    static void publish(SceneData scene, OcclusionSnapshot state) {
+        snapshots.put(scene, state);
+        latest = state;
     }
 
     public static void clear() {
@@ -192,8 +201,8 @@ public final class Interior {
             var foreign = RoomWallOcclusion.capture(player, targets, sight);
             var boundary = RoomBoundary.capture(targets);
             HashSet<Wall> blocked = new HashSet<>();
-            // Every selected wall must obstruct a protected target. Do not add
-            // entire camera-facing room contours without an occlusion test.
+            // Outdoors the obstruction test applies to individual walls and to the building
+            // obscuring the player. Indoor selection remains per wall.
             if (outdoor != null) {
                 for (var wall : outdoor.walls()) {
                     blocked.add(new Wall(wall.x(), wall.y(), floor, wall.kind()));
@@ -202,80 +211,120 @@ public final class Interior {
             for (var wall : foreign.hidden()) {
                 blocked.add(new Wall(wall.x(), wall.y(), wall.floor(), wall.kind()));
             }
-            var direct = occupiedRoom.isEmpty() ? new HashSet<Wall>() : bodyWalls(sight);
-            blocked.addAll(direct);
-            ArrayList<Fading> walls = new ArrayList<>();
+            Set<Wall> direct = occupiedRoom.isEmpty() ? Set.of() : bodyWalls(sight);
+            if (!direct.isEmpty()) {
+                blocked.addAll(direct);
+            }
+            ArrayList<Fading> walls = new ArrayList<>(blocked.size());
             for (Wall wall : blocked) {
                 walls.add(new Fading(wall, 1f));
             }
-            java.util.Comparator<Fading> roomFacingFirst =
-                    java.util.Comparator.comparingInt(
-                            fading -> {
-                                Wall wall = fading.wall();
-                                if (direct.contains(wall)) return -1;
-                                float cameraAxis = wall.kind() == 1 ? sight.cy() : sight.cx();
-                                int face = roomFace(occupiedRoom, wall.x(), wall.y(), wall.kind(), cameraAxis);
-                                return face > 0 ? 0 : 1;
-                            });
-            walls.sort(
-                    roomFacingFirst.thenComparingDouble(
-                            fading -> {
-                                Wall wall = fading.wall();
-                                return Math.pow(wall.x() - player.getX(), 2) + Math.pow(wall.y() - player.getY(), 2);
-                            }));
+            if (walls.size() > 1) {
+                java.util.Comparator<Fading> order =
+                        java.util.Comparator.comparingDouble(
+                                fading -> {
+                                    double x = fading.wall().x() - sight.px();
+                                    double y = fading.wall().y() - sight.py();
+                                    return x * x + y * y;
+                                });
+                if (!occupiedRoom.isEmpty()) {
+                    java.util.Comparator<Fading> roomFacingFirst =
+                            java.util.Comparator.comparingInt(
+                                    fading -> {
+                                        Wall wall = fading.wall();
+                                        if (direct.contains(wall)) {
+                                            return -1;
+                                        }
+                                        float axis = wall.kind() == 1 ? sight.cy() : sight.cx();
+                                        int face = roomFace(occupiedRoom, wall.x(), wall.y(), wall.kind(), axis);
+                                        return face > 0 ? 0 : 1;
+                                    });
+                    order = roomFacingFirst.thenComparing(order);
+                }
+                walls.sort(order);
+            }
             if (walls.size() > MAX_WALLS) {
                 walls.subList(MAX_WALLS, walls.size()).clear();
             }
-            walls =
-                    WallTopology.capture(
-                            walls, IsoWorld.instance.getCell(), CutawayProjection.Camera.perspective(sight), MAX_WALLS);
-            for (int i=0; i<walls.size(); i++) {
-                var f = walls.get(i);
-                if (!f.maskOnly() && direct.contains(f.wall()))
-                    walls.set(i,new Fading(f.wall(),f.amount(),f.startArc(),f.endArc(),false,f.window(),true));
+            if (!walls.isEmpty()) {
+                walls = WallTopology.capture(
+                        walls, IsoWorld.instance.getCell(), CutawayProjection.Camera.perspective(sight), MAX_WALLS);
+            }
+            if (!direct.isEmpty()) {
+                for (int i = 0; i < walls.size(); i++) {
+                    var f = walls.get(i);
+                    if (!f.maskOnly() && direct.contains(f.wall())) {
+                        walls.set(i,
+                                new Fading(f.wall(), f.amount(), f.startArc(), f.endArc(), false, f.window(), true));
+                    }
+                }
             }
             long costSelection = System.nanoTime();
-            var blackRooms = roomShades.stream().filter(shade -> shade.ratio() <= 0.001f)
-                    .map(NativeRooms.Shade::rect).toList();
+            var blackRooms = roomShades.isEmpty()
+                    ? List.<Layout.Rect>of()
+                    : roomShades.stream()
+                            .filter(shade -> shade.ratio() <= 0.001f)
+                            .map(NativeRooms.Shade::rect)
+                            .toList();
             var openings =
                     occupiedRoom.isEmpty() && outdoor == null
                             ? new OpeningFade.Capture(List.of(), Map.of())
                             : OpeningFade.capture(player, outdoor == null ? targets : upper, sight, outdoor,
                                     blocked, blackRooms);
             openings = ObjectFade.capture(openings, IsoWorld.instance.getCell(), player, floor, System.nanoTime());
+            // A staircase can cover the player even when no wall or room cutaway is active.
+            openings = StairOcclusion.capture(openings, player, sight);
             long costOpenings = System.nanoTime();
             if (occupiedRoom.isEmpty() && outdoor == null) {
                 upper.clear();
             }
-            // Self-built rooms may have no map RoomDef/BuildingDef at all.
-            upper.addAll(BuiltUpperFloors.capture(player));
+            // Only use the local fallback when no mapped outdoor structure owns this tile.
+            // A partial walkway flood can otherwise clip a strip out of the adjoining roof.
+            if (outdoor == null || !outdoor.mappedCover()) {
+                upper.addAll(BuiltUpperFloors.capture(player));
+            }
+            // Slopes clip only upper geometry. Keep them out of wall, opening and room visibility capture.
+            if (outdoor != null && !outdoor.eaves().isEmpty()) {
+                upper.addAll(outdoor.eaves());
+            }
             // Room visibility changes inside one building do not change its roof footprint.
-            var roofRegions = new ArrayList<>(upper);
-            if (!occupiedRoom.isEmpty() && square != null && square.getBuilding()!=null
-                    && square.getBuilding().getDef()!=null) {
+            var upperFloors = List.copyOf(upper);
+            List<Layout.Rect> roofRegions = upperFloors;
+            if (!occupiedRoom.isEmpty() && square != null && square.getBuilding() != null
+                    && square.getBuilding().getDef() != null) {
                 var b = square.getBuilding().getDef();
-                roofRegions.removeIf(r -> r.x()>=b.getX() && r.y()>=b.getY()
-                        && r.x()+r.width()<=b.getX()+b.getW() && r.y()+r.height()<=b.getY()+b.getH());
-                roofRegions.add(new Layout.Rect(b.getX(),b.getY(),b.getW(),b.getH()));
-                roofRegions.sort(java.util.Comparator.comparingInt(Layout.Rect::x).thenComparingInt(Layout.Rect::y));
+                upper.removeIf(r -> r.x() >= b.getX() && r.y() >= b.getY()
+                        && r.x() + r.width() <= b.getX() + b.getW() && r.y() + r.height() <= b.getY() + b.getH());
+                upper.add(new Layout.Rect(b.getX(), b.getY(), b.getW(), b.getH()));
+                upper.sort(java.util.Comparator.comparingInt(Layout.Rect::x).thenComparingInt(Layout.Rect::y));
+                roofRegions = List.copyOf(upper);
             }
             int roofTop = floor + 1;
-            for (int i = 0; i < frame.scene.meshCount; i++) {
-                roofTop = Math.max(roofTop, frame.scene.meshes[i].level);
+            if (square != null && !roofRegions.isEmpty()) {
+                // FrameFill has already reset meshCount here. ChunkCache fills it after capture.
+                // Use only the buildings in this view, including trim one level above the top room.
+                if (!occupiedRoom.isEmpty() && square.getBuilding() != null && square.getBuilding().getDef() != null) {
+                    roofTop = Math.max(roofTop, square.getBuilding().getDef().getMaxLevel() + 1);
+                }
+                for (var building : shadeBuildings) {
+                    roofTop = Math.max(roofTop, building.getMaxLevel() + 1);
+                }
+                roofTop = Math.min(31, roofTop);
             }
+            var roof = RoofEdges.capture(player, roofRegions, roofTop, outdoor);
             OcclusionSnapshot state =
                     new OcclusionSnapshot(
                             frame.scene.originX,
                             frame.scene.originY,
                             frame.scene.originZ,
                             List.copyOf(rooms),
-                            List.copyOf(upper),
+                            upperFloors,
                             nativeMode,
                             outdoor != null,
                             List.copyOf(walls),
-                            RoofEdges.capture(player, roofRegions, roofTop, outdoor),
+                            roof.edges(),
                             boundary,
-                            openings,
+                            roof.apply(openings),
                             TreeClearing.selection(frame.scene),
                             roomShades,
                             floor,
@@ -290,13 +339,12 @@ public final class Interior {
                             ey,
                             ez,
                             NearbyFade.area(player.getX(), player.getY(), sight.cx(), sight.cy()));
-            snapshots.put(frame.scene, state);
-            latest = state;
+            publish(frame.scene, state);
             int roomKey = occupiedRoom.hashCode() * 31 + floor;
             if (!occupiedRoom.isEmpty() && reportedRoom != roomKey) {
                 reportedRoom = roomKey;
                 System.out.println(
-                        "[OldPoint] cutaway 0.6.144: room="
+                        "[OldPoint] cutaway room="
                                 + occupiedRoom
                                 + ", floor="
                                 + floor
@@ -306,6 +354,8 @@ public final class Interior {
                                 + walls.size()
                                 + ", roof art="
                                 + state.roofs().size()
+                                + ", packed trim="
+                                + roof.fascia().size()
                                 + ", near openings="
                                 + openings.instances().size()
                                 + ", foreign wall segments="
@@ -317,9 +367,10 @@ public final class Interior {
                                 + ","
                                 + (ez + frame.scene.originZ));
             }
-            RoofModels.capture(frame, player, roofRegions, outdoor);
+            RoofModels.capture(frame, player, roofRegions, roofTop, outdoor);
             InteriorCost.record(
-                    !occupiedRoom.isEmpty(), costStart, costNative, costSelection, costOpenings, System.nanoTime());
+                    !occupiedRoom.isEmpty(), costStart, costNative, costSelection, costOpenings, System.nanoTime(),
+                    roof.fascia().size());
         } finally {
             CaptureScan.endFrame();
         }
@@ -338,8 +389,17 @@ public final class Interior {
         return (cameraAxis - plane) * interiorSide < 0 ? 1 : -1;
     }
 
+    public static boolean ownsRoomSelection(Frame frame) {
+        OcclusionSnapshot state = latest;
+        return frame != null && !frame.onCamera && state != null && CameraController.topDownActive()
+                && snapshots.get(frame.scene) == state;
+    }
+
     public static void roomCulling() {
-        ViewpointVisibilityAdapter.roomCulling();
+        // Rooms.selected has no frame argument. CameraCapture publishes or resets before Rooms.select.
+        if (latest != null) {
+            ViewpointVisibilityAdapter.roomCulling();
+        }
     }
 
     public static boolean hideModel(float x, float y, float x2, float y2, int floor) {

@@ -1,21 +1,32 @@
 package oldpoint.viewpoint;
 
 import java.lang.reflect.Field;
+import me.zed_0xff.zombie_buddy.Patch;
 import viewpoint.core.Frame;
 
 /** Adapts Viewpoint portal visibility to OldPoint's independently selected cutaway geometry. */
-final class ViewpointVisibilityAdapter {
+public final class ViewpointVisibilityAdapter {
     private static Field roomsView;
     private static Field[] roomViewFields;
     private static Field roomsHiding;
 
     private ViewpointVisibilityAdapter() {}
 
+    // VP 0.1.7.2 calls read after updating topology. Returning false leaves hiding off and avoids
+    // reading every door and launching a selection job whose result roomCulling would discard.
+    @Patch(className = "viewpoint.visibility.Rooms", methodName = "read", strictMatch = true)
+    public static final class RoomReadPatch {
+        @Patch.OnEnter(skipOn = true)
+        public static boolean enter(@Patch.Argument(0) Frame frame) {
+            return Interior.ownsRoomSelection(frame);
+        }
+    }
+
+    // Compatibility entry point for Bridge.roomView. The read hook does not need to change the eye.
     static void roomView(Object value) {
-        if (!CameraController.topDownActive()) {
+        if (!(value instanceof Frame frame) || !Interior.ownsRoomSelection(frame)) {
             return;
         }
-        Frame frame = (Frame) value;
         try {
             if (roomsView == null) {
                 roomsView = Class.forName("viewpoint.visibility.Rooms").getDeclaredField("view");
@@ -52,7 +63,7 @@ final class ViewpointVisibilityAdapter {
             // eye to the player while drawing an overhead exterior view omits
             // interior walls but leaves their doors/models visible. OldPoint's
             // local structural cutaway now owns indoor visibility in this mode.
-            // Called only after Rooms.selected() has joined its selection job.
+            // Keep this fallback after Rooms.selected() for paths where VP did run a selection job.
             // Writing this at select() exit races with choose(), which writes true.
             if (roomsHiding == null) {
                 roomsHiding = Class.forName("viewpoint.visibility.Rooms").getDeclaredField("hiding");

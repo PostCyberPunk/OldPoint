@@ -26,7 +26,8 @@ public final class VisionIndicator {
     private VisionIndicator() {}
 
     public static void iris(Object pipeline, FrameContext frame) {
-        if (!VisionSystem.active() || failed) {
+        if (failed || frame == null || VisionSystem.indicatorState(frame.scene) == null) {
+            irisDepth = null;
             return;
         }
         try {
@@ -44,7 +45,7 @@ public final class VisionIndicator {
     }
 
     public static void draw() {
-        if (!VisionSystem.active() || !CameraDrawing.drawTopDown() || failed || SettingsWindow.shown()) {
+        if (!VisionSystem.indicatorEnabled() || !CameraDrawing.drawTopDown() || failed || SettingsWindow.shown()) {
             return;
         }
         try {

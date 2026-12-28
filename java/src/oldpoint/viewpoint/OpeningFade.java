@@ -11,6 +11,7 @@ import viewpoint.world.WorldMesher;
 import zombie.characters.IsoGameCharacter;
 import zombie.iso.IsoWorld;
 import zombie.iso.SpriteDetails.IsoFlagType;
+import zombie.iso.SpriteDetails.IsoObjectType;
 import zombie.iso.objects.IsoDoor;
 import zombie.iso.objects.IsoWindow;
 import zombie.iso.objects.IsoCurtain;
@@ -18,23 +19,38 @@ import zombie.iso.objects.IsoThumpable;
 
 /** Cached openings and attached decorations sharing selected near-wall rules. */
 public final class OpeningFade {
+    // VP AtlasGroups uses units 64..71. With grouping disabled the shell still binds slot zero at 64.
+    private static final int FIRST_ATLAS_UNIT = 64;
+    private static final String SINGLE_PAGE = "uOPAtlasIdentity";
+    private static final String[] SHELL_PAGES = {
+        "uOPAtlasPages[0]", "uOPAtlasPages[1]", "uOPAtlasPages[2]", "uOPAtlasPages[3]",
+        "uOPAtlasPages[4]", "uOPAtlasPages[5]", "uOPAtlasPages[6]", "uOPAtlasPages[7]"
+    };
     private static final ThreadLocal<viewpoint.platform.GlProgram> programs = new ThreadLocal<>();
 
     static void program(viewpoint.platform.GlProgram program) {
-        if (program.has("uOPAtlasIdentity")) {
+        if (program.has(SINGLE_PAGE) || program.has(SHELL_PAGES[0])) {
             programs.set(program);
         } else {
             programs.remove();
         }
     }
 
-    public static void atlasBound(Object[] arguments) {
-        var program = programs.get();
-        if (program == null || !CameraDrawing.drawTopDown() || arguments.length == 0) {
-            return;
+    static String atlasUniform(int unit) {
+        if (unit == 0) {
+            return SINGLE_PAGE;
         }
-        if (arguments[arguments.length - 1] instanceof zombie.core.textures.TextureID page) {
-            program.setInt("uOPAtlasIdentity", page.getID());
+        int slot = unit - FIRST_ATLAS_UNIT;
+        return slot >= 0 && slot < SHELL_PAGES.length ? SHELL_PAGES[slot] : null;
+    }
+
+    public static void atlasBound(int unit, zombie.core.textures.TextureID page) {
+        var program = programs.get();
+        if (program != null && page != null && CameraDrawing.drawTopDown()) {
+            String name = atlasUniform(unit);
+            if (name != null) {
+                program.setInt(name, page.getID());
+            }
         }
     }
 
@@ -48,13 +64,19 @@ public final class OpeningFade {
             ObjectBounds bounds,
             Art art,
             float fade,
-            zombie.iso.IsoObject owner) {
+            zombie.iso.IsoObject owner,
+            int indicator) {
         Instance(int model, float x, float y, float up, ObjectBounds bounds, Art art, float fade) {
             this(model, x, y, up, bounds, art, fade, null);
         }
 
-        Instance withFade(float amount) {
-            return new Instance(model, x, y, up, bounds, art, amount, owner);
+        Instance(int model, float x, float y, float up, ObjectBounds bounds, Art art, float fade,
+                zombie.iso.IsoObject owner) {
+            this(model, x, y, up, bounds, art, fade, owner, 0);
+        }
+
+        Instance withFade(float amount, boolean current) {
+            return new Instance(model, x, y, up, bounds, art, amount, owner, current ? indicator : 0);
         }
     }
 
@@ -124,6 +146,31 @@ public final class OpeningFade {
             }
         }
         return false;
+    }
+
+    // The door-frame sheet also contains structural double doors. Conversely, a bathroom
+    // fixture has the doorFrN tile type. Require both the frame sheet and the matching type.
+    private static boolean hiddenFrame(
+            zombie.iso.sprite.IsoSprite sprite,
+            OpeningEdge.Edge edge,
+            OutdoorCutaway.Selection outdoor,
+            List<Layout.Rect> blackRooms) {
+        if (edge == null || !sprite.name.startsWith("fixtures_doors_frames_")) {
+            return false;
+        }
+        boolean north = edge.kind() == 1;
+        if (sprite.getType() != (north ? IsoObjectType.doorFrN : IsoObjectType.doorFrW)
+                || !outdoor.opening(edge.x(), edge.y(), edge.kind())) {
+            return false;
+        }
+        var props = sprite.getProperties();
+        if (props.has(IsoFlagType.WallN) || props.has(IsoFlagType.WallW)
+                || props.has(IsoFlagType.WallNW) || props.has(IsoFlagType.WallSE)
+                || props.has(IsoFlagType.DoorWallN) || props.has(IsoFlagType.DoorWallW)) {
+            return false;
+        }
+        return Layout.contains(blackRooms, edge.x(), edge.y())
+                || Layout.contains(blackRooms, edge.x() - (north ? 0 : 1), edge.y() - (north ? 1 : 0));
     }
 
     static Capture capture(
@@ -259,7 +306,9 @@ public final class OpeningFade {
                 }
                 var object = SquareObjects.get(objects, i);
                 var main = object.getSprite();
-                if (main == null || main.name == null) {
+                // RoofEdges controls fascia by the upper square, never by a nearby wall's opacity.
+                if (main == null || main.name == null || object.isFascia() || RoofAccents.name(main.name)
+                        || RoofEdges.shopTrim(square, object, main.name)) {
                     continue;
                 }
                 var mainEdge = OpeningEdge.of(object, x, y);
@@ -269,6 +318,8 @@ public final class OpeningFade {
                 boolean doorObject = object instanceof IsoDoor || object instanceof IsoThumpable t && t.isDoor();
                 boolean halfOpening = object instanceof IsoWindow || object instanceof IsoCurtain
                         || object instanceof zombie.iso.objects.IsoLightSwitch || OpeningEdge.translucentFurniture(main);
+                boolean checkFrames = outdoor != null && !blackRooms.isEmpty() && !doorObject && !halfOpening;
+                boolean hideMainFrame = checkFrames && hiddenFrame(main, mainEdge, outdoor, blackRooms);
                 boolean furnitureCandidate = furniture != null && furniture.candidate(square, object, main);
                 boolean doorCandidate =
                         furniture != null
@@ -276,7 +327,9 @@ public final class OpeningFade {
                                 && furniture.doorCandidate(square, mainEdge)
                                 && !furniture.nearWall(mainEdge);
                 boolean wholeObject =
-                        (wallPainting || furnitureCandidate || doorCandidate || nearby || mainEdge != null || mainDecoration != null)
+                        !hideMainFrame
+                                && (wallPainting || furnitureCandidate || doorCandidate || nearby
+                                        || mainEdge != null || mainDecoration != null)
                                 && (NearbyFade.eligible(object, main)
                                         || halfOpening
                                         || wallPainting
@@ -337,7 +390,8 @@ public final class OpeningFade {
                         }
                     }
                 }
-                for (var sprite : parts) {
+                for (int partIndex = 0; partIndex < parts.size(); partIndex++) {
+                    var sprite = parts.get(partIndex);
                     if (sprite == null || sprite.name == null) {
                         continue;
                     }
@@ -359,6 +413,11 @@ public final class OpeningFade {
                     // A painting or notice can be on an intact wall. Keep the source binding
                     // separate from the wall owner so hiding an overlay cannot hide its wall.
                     boolean blackout = blackTile && (painting || decoration != null && !doorObject && !halfOpening);
+                    if (checkFrames
+                            && (sprite == main ? hideMainFrame : hiddenFrame(sprite, edge, outdoor, blackRooms))) {
+                        // Bind only the frame. Its host wall still uses the selected wall contour.
+                        blackout = true;
+                    }
                     boolean nearObject = nearby && NearbyFade.eligible(object, sprite);
                     boolean opening =
                             edge != null
@@ -486,7 +545,10 @@ public final class OpeningFade {
                         if (wholeObject) {
                             pendingFurniture.merge(object, fade, Math::max);
                         }
-                        result.add(new Instance(model, rx, ry, up, bounds, art, fade, wholeObject ? object : null));
+                        int indicator = usePacked && wholeObject && partIndex == 0
+                                ? SwitchIndicator.capture(object, sprite, bind) : 0;
+                        result.add(new Instance(
+                                model, rx, ry, up, bounds, art, fade, wholeObject ? object : null, indicator));
                     }
                 }
             }

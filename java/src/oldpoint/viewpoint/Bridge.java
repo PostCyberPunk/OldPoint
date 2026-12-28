@@ -20,7 +20,7 @@ public final class Bridge {
         } catch (ClassNotFoundException | LinkageError | SecurityException unavailable) {
             System.out.println("[OldPoint] grass pass unavailable: " + unavailable);
         }
-        System.out.println("[OldPoint] loaded build 0.6.170: Viewpoint 0.1.7.2, game 42.23");
+        System.out.println("[OldPoint] loaded build 0.6.183: Viewpoint 0.1.7.2, game 42.23");
     }
 
     private Bridge() {}
@@ -955,16 +955,14 @@ public final class Bridge {
     @Patch(className = "viewpoint.render.TargetOutline", methodName = "mask", strictMatch = true)
     public static final class TreeOutlineMaskPatch {
         @Patch.OnEnter
-        public static void enter(
-                @Patch.Argument(0) viewpoint.render.FrameContext frame, @Patch.Argument(1) Object models) {
-            TreeClearing.beforeOutline(frame, models);
+        public static void enter(@Patch.Argument(0) viewpoint.render.FrameContext frame) {
             LootHighlight.beforeMask(frame);
         }
 
         @Patch.OnExit(onThrowable = Throwable.class)
         public static void exit(@Patch.Argument(0) viewpoint.render.FrameContext frame) {
-            TreeClearing.restoreTargeted(frame);
             LootHighlight.afterMask(frame);
+            TreeClearing.drawMask(frame);
         }
     }
 
@@ -995,6 +993,7 @@ public final class Bridge {
     public static final class PlayerOutlineCompositePatch {
         @Patch.OnEnter
         public static void enter(@Patch.This Object models) {
+            TreeClearing.composite();
             PlayerOutline.draw(models);
             VisionIndicator.draw();
         }
@@ -1004,9 +1003,8 @@ public final class Bridge {
     public static final class TreeOutlineWorldPatch {
         @Patch.OnExit
         public static void exit(@Patch.This Object renderer, @Patch.Argument(0) viewpoint.render.FrameContext frame) {
-            // OldPoint runs world() again for each extra loot container; draw trees and extras once.
+            // OldPoint runs world() again for each extra loot container.
             if (!LootHighlight.drawingExtra()) {
-                TreeClearing.afterOutlineWorld(renderer, frame);
                 LootHighlight.afterWorld(renderer, frame);
             }
         }
@@ -1095,7 +1093,8 @@ public final class Bridge {
     public static final class InteriorShaderPatch {
         @Patch.OnEnter(skipOn = true)
         public static boolean enter(@Patch.Argument(0) String path) {
-            return PlayerOutline.shader(path, null) != null || VisionIndicator.shader(path, null) != null;
+            return PlayerOutline.shader(path, null) != null || VisionIndicator.shader(path, null) != null
+                    || TreeCards.library(path, null) != null;
         }
 
         @Patch.OnExit
@@ -1125,11 +1124,12 @@ public final class Bridge {
         }
     }
 
-    @Patch(className = "viewpoint.render.Meshes", methodName = "bindPage", strictMatch = false)
+    // The single-page overload delegates here. Only observe the actual bind.
+    @Patch(className = "viewpoint.render.Meshes", methodName = "bindPage", strictMatch = true)
     public static final class CutawayAtlasIdentityPatch {
         @Patch.OnExit
-        public static void exit(@Patch.AllArguments Object[] arguments) {
-            OpeningFade.atlasBound(arguments);
+        public static void exit(@Patch.Argument(0) int unit, @Patch.Argument(1) zombie.core.textures.TextureID page) {
+            OpeningFade.atlasBound(unit, page);
         }
     }
 

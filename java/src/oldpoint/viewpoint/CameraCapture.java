@@ -38,6 +38,7 @@ final class CameraCapture {
         boolean depthCut = ProjectionDepth.capture(frame, overhead);
         if (!overhead) {
             TreeClearing.reset(frame.scene);
+            VisionSystem.reset(frame.scene);
             Interior.reset(frame.scene);
             cameraStates.put(frame, NORMAL);
 
@@ -64,12 +65,14 @@ final class CameraCapture {
         }
         // The same world axes as View.cameraX/Y and TreeClearing's camera point.
         ZombieVisibility.setPan(unpannedX - frame.eyeX, unpannedZ - frame.eyeZ);
+        long treeStart = System.nanoTime();
         // World X/Y point toward the camera along this horizontal direction.
         TreeClearing.capture(
                 frame,
                 player,
                 (float) (-frame.eyeX + dx * distance - frame.scene.originX - player.getX()),
                 (float) (-frame.eyeZ + dz * distance - frame.scene.originZ - player.getY()));
+        long treeNanos = System.nanoTime() - treeStart;
         Snapshot state =
                 new Snapshot(
                         true,
@@ -123,9 +126,13 @@ final class CameraCapture {
                 Core.getInstance().getScreenWidth(),
                 Core.getInstance().getScreenHeight(),
                 terrainHeight);
+        long visionStart = System.nanoTime();
         if (player instanceof zombie.characters.IsoPlayer local) {
             VisionSystem.capture(frame, local);
+        } else {
+            VisionSystem.reset(frame.scene);
         }
+        CaptureCost.record(treeNanos, visionStart, System.nanoTime());
         CameraController.syncCursor();
         return Rc2OrbitInterpolation.capture(true, frame);
     }

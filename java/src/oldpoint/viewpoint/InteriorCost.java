@@ -10,7 +10,8 @@ final class InteriorCost {
 
     private InteriorCost() {}
 
-    static void record(boolean inside, long start, long nativeEnd, long selected, long openings, long roofs) {
+    static void record(boolean inside, long start, long nativeEnd, long selected, long openings, long roofs,
+            int trimCount) {
         var t = inside ? indoor : outdoor;
         long now = System.nanoTime(), total = now - start;
         t.frames++;
@@ -62,6 +63,8 @@ final class InteriorCost {
                         + t.maximum / 1e6
                         + ", samples="
                         + t.frames
+                        + ", packed trim="
+                        + trimCount
                         + "; "
                         + ReadyMeshes.diagnostics());
         t.frames = t.nativeSum = t.selectionSum = t.openingSum = t.roofSum = t.totalSum = t.maximum = 0;

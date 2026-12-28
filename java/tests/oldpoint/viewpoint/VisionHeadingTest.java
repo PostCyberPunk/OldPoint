@@ -40,6 +40,7 @@ public final class VisionHeadingTest {
     private static float shadeMode;
     private static float shadeHeading;
     private static float shadeHalfAngle;
+    private static float axisX, axisY, innerCos, outerCos;
 
     public static void premain(String options, Instrumentation instrumentation) {
         instrumentation.addTransformer(new ClassFileTransformer() {
@@ -152,18 +153,24 @@ public final class VisionHeadingTest {
         }
     }
 
-    public static void set(GlProgram program, String uniform, float heading, float halfAngle) {
-        if (uniform.equals("uOPVisionHeading")) {
-            shadeHeading = heading;
-            shadeHalfAngle = halfAngle;
+    public static void set(GlProgram program, String uniform, float x, float y, float z) {
+        if (uniform.equals("uOPVisionCone")) {
+            shadeHalfAngle = z;
         }
     }
 
-    public static void set(GlProgram program, String uniform, float x, float y, float z) {}
-
-    public static void set(GlProgram program, String uniform, float x, float y, float z, float fourth) {}
+    public static void set(GlProgram program, String uniform, float x, float y, float z, float fourth) {
+        if (uniform.equals("uOPVisionAxis")) {
+            shadeHeading = (float) Math.atan2(y, x);
+            axisX = x;
+            axisY = y;
+            innerCos = z;
+            outerCos = fourth;
+        }
+    }
 
     public static void main(String[] args) throws Exception {
+        verifySightCoverage();
         Unsafe allocator = (Unsafe) field(Unsafe.class, "theUnsafe").get(null);
         TestPlayer player = (TestPlayer) allocator.allocateInstance(TestPlayer.class);
         player.controller = true;
@@ -214,7 +221,137 @@ public final class VisionHeadingTest {
         speed.setFloat(player.vehicle, -10.0f);
         seats.set(player.vehicle, new BaseVehicle.Passenger[] {null, driver});
         assertShadeMatchesNative("passenger in a reversing car", frame, player, VisionShade.DARKEN);
+        verifyShading(frame, player, allocator);
         System.out.println("PASS outside-field-of-view shading matches native lighting in seven driving scenarios");
+    }
+
+    private static double smooth(double angle, double half) {
+        double t = Math.min(1, Math.max(0, (angle - half + 0.14) / 0.28));
+        return t * t * (3 - 2 * t);
+    }
+
+    private static void verifySightCoverage() {
+        var random = new java.util.Random(174);
+        float[] angles = {18, 144, 163.95f, 164, 180, 288, 343.95f, 344, 355, 360};
+        for (int i = 0; i < 2048; i++) {
+            float heading = (float) (random.nextDouble(-Math.PI, Math.PI));
+            float degrees = i % 2 == 0 ? angles[(i / 2) % angles.length] : random.nextFloat(18, 360);
+            SightCoverage coverage = SightCoverage.extend(null, heading, degrees);
+            double outer = Math.toRadians(degrees) * 0.5 + 0.14;
+            for (int j = 0; j < 128; j++) {
+                // Exercise both feather edges, close-range points behind the player, and arbitrary directions.
+                double delta = switch (j % 4) {
+                    case 0 -> outer - 0.00001;
+                    case 1 -> -outer + 0.00001;
+                    default -> random.nextDouble(-Math.PI, Math.PI);
+                };
+                double r = j % 4 == 2 ? 1.69999 : random.nextDouble(48);
+                if (r >= 1.7 && Math.abs(delta) >= outer) {
+                    continue;
+                }
+                double px = j % 3 == 0 ? 0 : random.nextDouble();
+                double py = j % 3 == 1 ? 0.99999 : random.nextDouble();
+                // Reconstruct the four actual shader taps independently of the block intersection test.
+                double query = r > 0.001 ? r - Math.min(r, 0.35) : r;
+                int x = (int) Math.floor(32 + px + query * Math.cos(heading + delta) - 0.5);
+                int y = (int) Math.floor(32 + py + query * Math.sin(heading + delta) - 0.5);
+                for (int tap = 0; tap < 4; tap++) {
+                    int tx = x + (tap & 1);
+                    int ty = y + (tap >> 1);
+                    if (tx >= 0 && ty >= 0 && tx < 64 && ty < 64
+                            && (coverage.added(ty, null) & (1 << (tx / SightCoverage.BLOCK))) == 0) {
+                        throw new AssertionError("Missing shader tap " + tx + "," + ty + " for " + degrees);
+                    }
+                }
+            }
+        }
+        var forward = SightCoverage.extend(null, 0, 144);
+        int original = countSquares(forward, null);
+        if (SightCoverage.extend(forward, 0, 144) != forward) {
+            throw new AssertionError("Same heading must reuse coverage");
+        }
+        var turn = SightCoverage.extend(forward, 0.02f, 144);
+        var reverse = SightCoverage.extend(turn, (float) Math.PI, 144);
+        var wide = SightCoverage.extend(reverse, (float) Math.PI, 344);
+        int sum = original + countSquares(turn, forward) + countSquares(reverse, turn) + countSquares(wide, reverse);
+        if (countSquares(turn, forward) >= original || countSquares(reverse, turn) == 0
+                || countSquares(forward, null) != original || sum != 4096 || countSquares(wide, null) != 4096
+                || SightCoverage.extend(wide, 0, 18) != wide) {
+            throw new AssertionError("Turns must only add newly exposed squares and preserve older scenes");
+        }
+        int total = 0;
+        for (int degree = 0; degree < 360; degree++) {
+            total += countSquares(SightCoverage.extend(null, (float) Math.toRadians(degree), 144), null);
+        }
+        if (total >= 360 * 3000) {
+            throw new AssertionError("Expected fewer than 3000 squares per 144-degree sample");
+        }
+        System.out.println("PASS sight coverage and turns, mean 144-degree samples " + total / 360.0 + " of 4096");
+    }
+
+    private static int countSquares(SightCoverage coverage, SightCoverage previous) {
+        int total = 0;
+        for (int y = 0; y < 64; y++) {
+            total += Integer.bitCount(coverage.added(y, previous)) * SightCoverage.BLOCK;
+        }
+        return total;
+    }
+
+    private static void verifyShading(Frame frame, TestPlayer player, Unsafe allocator) throws Exception {
+        for (float cone : new float[] {-0.9f, -0.2f, 0.0f, 0.8f, 0.95f, 1.0f}) {
+            VisionSystem.coneResult(player, cone, cone);
+            VisionSystem.capture(frame, player);
+            VisionShade.uniforms(null);
+            double half = Math.toRadians(90 * (1 + cone));
+            for (int step = -4096; step <= 4096; step++) {
+                double angle = Math.PI * step / 4096;
+                double facing = axisX * Math.cos(angle) + axisY * Math.sin(angle);
+                double side = Math.abs(axisX * Math.sin(angle) - axisY * Math.cos(angle));
+                double delta = Math.abs(Math.IEEEremainder(angle - nativeHeading, 2 * Math.PI));
+                double original = half >= 3.1 ? 0 : smooth(delta, half);
+                double result = shadeHalfAngle >= 3.1 || facing >= innerCos ? 0
+                        : facing <= outerCos ? 1 : smooth(Math.atan2(side, facing), shadeHalfAngle);
+                if (!(Math.abs(original - result) < 0.00001)) {
+                    throw new AssertionError("Soft cone mismatch at " + angle + " for cone " + cone);
+                }
+            }
+        }
+        VisionShade.configure(VisionShade.OFF, 100);
+        if (VisionShade.needsSight()) {
+            throw new AssertionError("Disabled shading requested line of sight");
+        }
+        VisionShade.configure(VisionShade.GRADE, 0);
+        VisionSystem.capture(frame, player);
+        VisionShade.uniforms(null);
+        if (VisionShade.needsSight() || shadeMode != 0 || VisionSystem.indicatorState(frame.scene) == null) {
+            throw new AssertionError("Zero shading must leave the indicator active and skip the grid");
+        }
+        var cell = (zombie.iso.IsoCell) allocator.allocateInstance(zombie.iso.IsoCell.class);
+        var grid = new VisionSystem.LineOfSight(7, 8, 9, new int[128]);
+        var sample = new VisionSystem.SightSample(
+                new java.lang.ref.WeakReference<>(cell), 2, 4, 0, grid, SightCoverage.extend(null, 0, 144));
+        if (!sample.sameSource(cell, 2, 4, 10, 7, 8, 9)
+                || sample.sameSource(null, 2, 4, 10, 7, 8, 9)
+                || sample.sameSource(cell, 1, 4, 10, 7, 8, 9)
+                || sample.sameSource(cell, 2, 5, 10, 7, 8, 9)
+                || sample.sameSource(cell, 2, 4, 50_000_000, 7, 8, 9)
+                || sample.sameSource(cell, 2, 4, 10, 6, 8, 9)
+                || sample.sameSource(cell, 2, 4, 10, 7, 6, 9)
+                || sample.sameSource(cell, 2, 4, 10, 7, 8, 6)) {
+            throw new AssertionError("Unexpected lighting snapshot reuse");
+        }
+        VisionSystem.configure(true, 2);
+        VisionSystem.capture(frame, player);
+        if (VisionSystem.indicatorEnabled() || VisionSystem.visual(frame.scene) != null || !VisionSystem.active()) {
+            throw new AssertionError("Both overlays off must keep native visibility without a visual snapshot");
+        }
+        VisionSystem.configure(true, 0);
+        VisionSystem.capture(frame, player);
+        VisionSystem.reset(frame.scene);
+        if (VisionSystem.visual(frame.scene) != null || VisionSystem.indicatorState(frame.scene) != null) {
+            throw new AssertionError("Stale cone on a recycled scene");
+        }
+        System.out.println("PASS vision mask, indicator and lighting snapshot boundaries");
     }
 
     private static void verifyControllerCamera(TestPlayer player) throws Exception {
@@ -285,12 +422,12 @@ public final class VisionHeadingTest {
         if (!Double.isFinite(nativeHeading)) {
             throw new AssertionError("No direction reached native lighting: " + scenario);
         }
+        VisionShade.configure(mode, 100);
         VisionSystem.coneResult(player, nativeCone, nativeCone);
         VisionSystem.capture(frame, player);
         shadeMode = Float.NaN;
         shadeHeading = Float.NaN;
         shadeHalfAngle = Float.NaN;
-        VisionShade.configure(mode, 100);
         VisionShade.uniforms(null);
         if (shadeMode != mode) {
             throw new AssertionError("Outside-field-of-view shading was not enabled: " + scenario);

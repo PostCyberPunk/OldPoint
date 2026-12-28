@@ -1,11 +1,14 @@
 package oldpoint.viewpoint;
 
+import java.lang.ref.WeakReference;
 import me.zed_0xff.zombie_buddy.Patch;
 import zombie.characters.IsoGameCharacter;
 import zombie.characters.IsoPlayer;
 import zombie.characters.IsoZombie;
 import zombie.iso.Vector2;
 import zombie.iso.IsoCamera;
+import zombie.iso.IsoCell;
+import zombie.iso.LightingJNI;
 import viewpoint.core.Frame;
 import viewpoint.render.SceneData;
 
@@ -14,13 +17,30 @@ public final class VisionSystem {
     private static volatile boolean enabled = true;
     private static volatile int indicator = 1;
     private static volatile float nativeCone = -0.2f;
-    private static volatile Visual visual;
 
     record Visual(
             float x, float y, float z, float heading, float shadeHeading, float degrees, boolean aiming) {}
 
     /** Which squares around the player its line of sight reaches on its own level, a bit each (1 = seen). */
     record LineOfSight(int x0, int y0, int level, int[] bits) {}
+
+    // JNILighting.bCouldSee() refreshes on the local player's native lighting tick.
+    // Bound reuse during stalls too, as streamed squares can appear before lighting catches up.
+    record SightSample(
+            WeakReference<IsoCell> cell,
+            int player,
+            int tick,
+            long sampledAt,
+            LineOfSight grid,
+            SightCoverage coverage) {
+        boolean sameSource(IsoCell current, int index, int counter, long now, int x0, int y0, int level) {
+            return counter >= 0 && tick == counter && player == index && cell.refersTo(current)
+                    && now - sampledAt < 50_000_000L
+                    && grid.x0 == x0 && grid.y0 == y0 && grid.level == level;
+        }
+    }
+
+    private static volatile SightSample lastSample;
 
     static final int SIGHT_RADIUS = 32;
     static final int SIGHT_SIZE = SIGHT_RADIUS * 2;
@@ -42,6 +62,7 @@ public final class VisionSystem {
 
     public static synchronized void clearSight() {
         sightCache.clear();
+        lastSample = null;
     }
 
     private VisionSystem() {}
@@ -50,8 +71,8 @@ public final class VisionSystem {
         enabled = value;
         indicator = Math.max(0, Math.min(2, mode));
         if (!value) {
-            visual = null;
             snapshots.clear();
+            sights.clear();
             VisionFade.clear();
             clearSight();
         }
@@ -134,11 +155,16 @@ public final class VisionSystem {
         return original || !nativeQuery.get() && VisionFade.retained(zombie);
     }
 
+    static void reset(SceneData scene) {
+        snapshots.remove(scene);
+        sights.remove(scene);
+        lastSample = null;
+    }
+
     public static void capture(Frame frame, IsoPlayer player) {
-        if (!active() || player.isDead()) {
-            visual = null;
-            snapshots.remove(frame.scene);
-            sights.remove(frame.scene);
+        boolean shade = VisionShade.needsSight();
+        if (!active() || player.isDead() || (!shade && indicator == 2)) {
+            reset(frame.scene);
             return;
         }
         player.getLookVector(look);
@@ -151,7 +177,7 @@ public final class VisionSystem {
             shadeHeading = (float) Math.atan2(-look.y, -look.x);
         }
         float degrees = Math.max(18, Math.min(360, 180 * (1 + nativeCone)));
-        visual =
+        Visual visual =
                 new Visual(
                         player.getX(),
                         player.getY(),
@@ -161,29 +187,59 @@ public final class VisionSystem {
                         degrees,
                         aiming);
         snapshots.put(frame.scene, visual);
-        sights.put(frame.scene, sight(player));
+        LineOfSight grid = shade ? sight(player, visual) : null;
+        if (grid != null) {
+            sights.put(frame.scene, grid);
+        } else {
+            lastSample = null;
+            sights.remove(frame.scene);
+        }
     }
 
-    private static LineOfSight sight(IsoPlayer player) {
-        zombie.iso.IsoCell cell = zombie.iso.IsoWorld.instance == null ? null : zombie.iso.IsoWorld.instance.getCell();
-        if (cell == null) {
+    private static LineOfSight sight(IsoPlayer player, Visual visual) {
+        IsoCell cell = zombie.iso.IsoWorld.instance == null ? null : zombie.iso.IsoWorld.instance.getCell();
+        int index = player.getPlayerNum();
+        if (cell == null || index < 0 || index >= 4) {
             return null;
         }
-        int index = player.getPlayerNum();
-        int x0 = (int) Math.floor(player.getX()) - SIGHT_RADIUS;
-        int y0 = (int) Math.floor(player.getY()) - SIGHT_RADIUS;
+        int x0 = (int) Math.floor(visual.x) - SIGHT_RADIUS;
+        int y0 = (int) Math.floor(visual.y) - SIGHT_RADIUS;
         int level = StairView.floor(player);
-        int[] bits = new int[SIGHT_SIZE * SIGHT_SIZE / 32];
+        int tick = LightingJNI.getUpdateCounter(index);
+        long now = System.nanoTime();
+        SightSample sample = lastSample;
+        if (sample != null && !sample.sameSource(cell, index, tick, now, x0, y0, level)) {
+            sample = null;
+        }
+        SightCoverage previous = sample == null ? null : sample.coverage;
+        SightCoverage coverage = SightCoverage.extend(previous, visual.shadeHeading, visual.degrees);
+        if (coverage == previous) {
+            return sample.grid;
+        }
+        int[] bits;
+        if (sample == null) {
+            bits = new int[SIGHT_SIZE * SIGHT_SIZE / 32];
+            java.util.Arrays.fill(bits, -1);
+        } else {
+            // A scene can still be drawing from the previous bits. Keep its original expiry too.
+            bits = sample.grid.bits.clone();
+            now = sample.sampledAt;
+        }
         for (int j = 0; j < SIGHT_SIZE; j++) {
-            for (int i = 0; i < SIGHT_SIZE; i++) {
-                zombie.iso.IsoGridSquare square = cell.getGridSquare(x0 + i, y0 + j, level);
-                if (square == null || square.isCouldSee(index)) {
-                    int n = j * SIGHT_SIZE + i;
-                    bits[n >> 5] |= 1 << (n & 31);
+            for (int blocks = coverage.added(j, previous); blocks != 0; blocks &= blocks - 1) {
+                int start = Integer.numberOfTrailingZeros(blocks) * SightCoverage.BLOCK;
+                for (int i = start; i < start + SightCoverage.BLOCK; i++) {
+                    var square = cell.getGridSquare(x0 + i, y0 + j, level);
+                    if (square != null && !square.isCouldSee(index)) {
+                        int n = j * SIGHT_SIZE + i;
+                        bits[n >> 5] &= ~(1 << (n & 31));
+                    }
                 }
             }
         }
-        return new LineOfSight(x0, y0, level, bits);
+        LineOfSight grid = new LineOfSight(x0, y0, level, bits);
+        lastSample = new SightSample(new WeakReference<>(cell), index, tick, now, grid, coverage);
+        return grid;
     }
 
     static LineOfSight sight(SceneData scene) {
@@ -194,8 +250,12 @@ public final class VisionSystem {
         return active() ? snapshots.get(scene) : null;
     }
 
+    static boolean indicatorEnabled() {
+        return indicator != 2 && active();
+    }
+
     static Visual indicatorState(SceneData scene) {
-        if (!active() || indicator == 2) {
+        if (!indicatorEnabled()) {
             return null;
         }
         Visual v = snapshots.get(scene);

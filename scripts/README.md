@@ -32,7 +32,7 @@ Both compile `java/src/` into `java/build/OldPoint.jar`. By default the JAR is a
 | Suite | Scope |
 | --- | --- |
 | Camera | Lifecycle, drag input, frame capture, drawing, and exceptional cleanup. |
-| Occlusion | Indoor/outdoor selection, topology and contours, object opacity, rule packing, geometry, and projection boundaries. |
+| Occlusion | Indoor/outdoor selection with roof slopes from the Viewpoint JAR, topology and contours, object opacity, rule packing, geometry, and projection boundaries. |
 | Hooks | Real ByteBuddy inlining across packages, projection, vision, controller logic, and Lua menus. |
 | Reference | Native column selection, bytecode templates, independent screen-projection queries, and contour models. |
 | All | All suites above. |
@@ -85,7 +85,7 @@ Run Reference for occlusion algorithm changes or dependency upgrades. Generated 
 | 分组 | 内容 |
 | --- | --- |
 | Camera | 生命周期、拖动输入、帧捕获、绘制与异常清理 |
-| Occlusion | 室内外选择、拓扑与轮廓、对象透明度、规则打包、几何和投影边界 |
+| Occlusion | 室内外选择（从 Viewpoint JAR 读取屋面坡度）、拓扑与轮廓、对象透明度、规则打包、几何和投影边界 |
 | Hooks | 真实 ByteBuddy 内联后的跨包执行、渲染投影、视野、手柄逻辑及 Lua 菜单 |
 | Reference | 原版列选择、游戏字节码模板、独立屏幕投影查询与轮廓模型对照 |
 | All | 以上全部 |

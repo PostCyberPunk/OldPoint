@@ -116,6 +116,8 @@ public final class ProjectionDepthTest {
         }
         System.out.println("PASS: upscaler near and far, reused/independent normal scene isolation and Iris projection/history inputs");
         inline("CameraPatch", "viewpoint.render.FrameContext", "camera");
+        inline("OverheadGrass$FramePatch", "viewpoint.render.GrassPass", "draw");
+        inline("OverheadGrass$StoragePatch", "viewpoint.render.GrassStorage", "begin");
         inline("PackPatch", "viewpoint.render.PackStages", "uniforms");
         inline("IrisProjectionPatch", "viewpoint.render.IrisUniforms", "matrices");
         inline("IrisCameraPatch", "viewpoint.render.IrisUniforms", "camera");

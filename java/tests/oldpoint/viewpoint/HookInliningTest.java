@@ -37,10 +37,182 @@ public final class HookInliningTest {
         check("BloodFxCompat$ReliefPatch", false);
         check("BloodFxCompat$SplatCutPatch", false);
         check("NearVegetationCompat$LeavesPatch", false);
+        weave("Bridge$CutawayAtlasIdentityPatch", "render.Meshes", "bindPage", 2);
+        weave("ViewpointVisibilityAdapter$RoomReadPatch", "visibility.Rooms", "read", 1);
+        weave("TileVisibility$UploadPatch", "render.ChunkMeshData", "upload", 0);
+        weave("TileVisibility$SurfacePatch", "render.SurfacePass", "gbuffer", 1);
+        weave("TileVisibility$GlassPatch", "render.SurfacePass", "translucent", 2);
+        weave("TileVisibility$CascadePatch", "render.CascadeLayers", "draw", 6);
+        weave("NearShadow$CascadePatch", "render.ShadowPass", "cascade", 3);
+        weave("TileVisibility$ShadowPatch", "render.Meshes", "draw", 4);
+        weave("TileVisibility$CollectPatch", "render.Meshes", "collect", 3);
+        weave("Bridge$TreeOutlineMaskPatch", "render.TargetOutline", "mask", 2);
+        weave("Bridge$TreeOutlineWorldPatch", "render.TargetOutline", "world", 1);
+        weave("Bridge$PlayerOutlineCompositePatch", "render.ModelPass", "endFrame", 0);
         grassShaders();
+        atlasShaders();
+        lampShaders();
+        mistShaders();
+        playerMask();
+        profileSummary();
+        midframeTiming();
         CameraBlendTest.run();
         WindowSurfaceTest.run();
-        System.out.println("PASS 14 production Hooks inlined into a foreign package");
+        System.out.println("PASS 14 fixture hooks and 13 Viewpoint methods with production advice inlined");
+    }
+
+    private static void profileSummary() {
+        String report = "65 fps | pack default | gpu ms shadow 1.78 (11.06)"
+                + " | gpu parts ms/frame: world 1.32, grass 0.25, grass blades 0.04, glass water 0.00"
+                + ", composite 0.14 (0.28 per run), taa 1.33, glass models 0.23"
+                + " | render cpu ms shadow 0.60 (5.90) | draws/frame 1000 | main ms cache 0.20"
+                + " | builds/frame 2.1 | builds by cause new 1 | rebuilds/frame 0.1"
+                + " | main thread frame 33.33 ms (30 fps) | zombies loaded 43";
+        String summary = CaptureCost.summary(report);
+        if (!summary.contains("65 fps") || !summary.contains("grass 0.25, grass blades 0.04")
+                || !summary.contains("render cpu ms") || !summary.contains("main thread frame")
+                || !summary.contains("draws/frame 1000") || !summary.contains("builds by cause new 1")
+                || !summary.contains("rebuilds/frame 0.1")
+                || !summary.endsWith(" | gpu detail ms world 1.32, composite 0.14, taa 1.33, glass models 0.23")
+                || !summary.contains("builds/frame") || summary.contains("zombies") || summary.contains("glass water")
+                || !CaptureCost.summary(null).isEmpty() || !CaptureCost.summary("unknown layout").isEmpty()) {
+            throw new AssertionError("VP timing summary incomplete or invalid");
+        }
+        String layers = " | cascade layers drawn/frame near 0.200, mid 0.150 (for box or sun 0.120, casters gone 0.030,"
+                + " far world 0.000, casters settled 0.000); casters over them/frame near 5.0, mid 7.0";
+        String parts = "70 fps | pack default | gpu ms shadow 2.30 air 1.30"
+                + " | gpu parts ms/frame: near cascade 0.40, mid cascade 0.30, far cascade 0.16 (0.80 x 20%)"
+                + ", lamp maps 0.25, headlight maps 0.09, air 1.05, sun air 0.35, sun air fill 0.05"
+                + ", sun rooms 0.10, sun rooms bounds 0.01, air main 0.60 | render cpu ms air 5.10"
+                + layers + " | unrelated section";
+        String detail = " | gpu detail ms near cascade 0.40, mid cascade 0.30, far cascade 0.16"
+                + ", lamp maps 0.25, headlight maps 0.09, air 1.05, sun air 0.35, sun rooms 0.10, air main 0.60";
+        for (char decimal : new char[] {'.', ','}) {
+            String timings = CaptureCost.summary(parts.replace('.', decimal));
+            if (!timings.contains("gpu ms shadow 2.30 air 1.30".replace('.', decimal))
+                    || !timings.contains("render cpu ms air 5.10".replace('.', decimal))
+                    || !timings.endsWith((layers + detail).replace('.', decimal))) {
+                throw new AssertionError("VP stage and component timings must stay separate: " + timings);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void midframeTiming() throws Exception {
+        // Use an isolated VP class with no generated frame. Its real fast return needs no OpenGL context.
+        var loader = HookInliningTest.class.getClassLoader();
+        var original = Class.forName("viewpoint.render.FrameGenPass", false, loader);
+        var target = new ByteBuddy().redefine(original).visit(advice("MidframeCost").on(named("midframe")))
+                .make().load(loader, ClassLoadingStrategy.Default.CHILD_FIRST).getLoaded();
+        var midframe = target.getMethod("midframe");
+        var field = CameraDrawing.class.getDeclaredField("drawing");
+        field.setAccessible(true);
+        var drawing = (ThreadLocal<CameraCapture.Snapshot>) field.get(null);
+        try {
+            drawing.set(CameraCapture.NORMAL);
+            midframe.invoke(null);
+            if (!MidframeCost.take().isEmpty()) {
+                throw new AssertionError("Ordinary views must not contribute to overhead timings");
+            }
+            drawing.set(new CameraCapture.Snapshot(true, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            midframe.invoke(null);
+            midframe.invoke(null);
+            if (!MidframeCost.take().endsWith(" calls=2") || !MidframeCost.take().isEmpty()) {
+                throw new AssertionError("Each overhead midframe belongs to one reporting interval");
+            }
+        } finally {
+            drawing.remove();
+        }
+        MidframeCost.record(1_250_000L);
+        MidframeCost.record(3_000_000L);
+        if (!MidframeCost.take().equals(" | midframe ms mean=2.125 max=3.000 calls=2")) {
+            throw new AssertionError("Expected per-call mean and peak elapsed milliseconds");
+        }
+    }
+
+    private static void atlasShaders() throws Exception {
+        for (String file : new String[] {"far_shell.vert", "gbuffer_shell.frag", "far_shell.frag",
+                "mesh.vert", "gbuffer.frag", "iris/far_shell_vertex.glsl", "iris/far_shell_fragment.glsl"}) {
+            try (var input = HookInliningTest.class.getResourceAsStream("/viewpoint/shaders/" + file)) {
+                String original = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                String patched = OcclusionShaders.shader(file, original);
+                String key = switch (file) {
+                    case "far_shell.vert" -> "uOPAtlasPages[aDraw >> ATLAS_SLOT_SHIFT]";
+                    case "gbuffer_shell.frag", "far_shell.frag" -> "uOPAtlasPages[vAtlas]";
+                    default -> "uOPAtlasIdentity";
+                };
+                if (!patched.contains(key) || !patched.equals(OcclusionShaders.shader(file, patched))
+                        || (file.equals("far_shell.frag") && !patched.contains("albedo *= oldPointRoomLight();"))) {
+                    throw new AssertionError("Invalid atlas lookup or room lighting for " + file);
+                }
+            }
+        }
+    }
+
+    private static void mistShaders() throws Exception {
+        String file = "lib/distance.glsl";
+        for (String pack : new String[] {"default", "somber"}) {
+            String path = "/viewpoint/shaderpacks/" + pack + "/shaders/" + file;
+            try (var input = HookInliningTest.class.getResourceAsStream(path)) {
+                if (input == null) {
+                    throw new AssertionError("Missing Viewpoint shader " + path);
+                }
+                String original = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                String shader = OverheadWeather.library(file, original);
+                String gate = "mistOpen(uOPWeatherActive > 0.5 ? uOPWeatherPlayer : uEye, pos)";
+                if (shader.indexOf(gate) == shader.lastIndexOf(gate) || shader.contains("mistOpen(opEye, pos)")
+                        || !shader.contains("mistDepth(mistHeight(opEye.y), view.y, opD)")
+                        || !shader.contains("float h0 = mistHeight(opEye.y);")
+                        || !shader.contains("d = distance(pos, opEye);")) {
+                    throw new AssertionError("Unstable mist room test or incorrect ray depth in " + pack);
+                }
+            }
+        }
+    }
+
+    private static void lampShaders() throws Exception {
+        for (String file : new String[] {"lib/lamp_air.glsl", "volume.frag", "gbuffer.frag"}) {
+            try (var input = HookInliningTest.class.getResourceAsStream("/viewpoint/shaders/" + file)) {
+                String original = new String(input.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                if (file.equals("gbuffer.frag")) {
+                    String shader = OcclusionShaders.shader(file, original);
+                    int code = shader.indexOf("int indicator=int(opOpeningMax(vOPOpening).w)");
+                    int light = shader.indexOf("oldPointSwitchPixel(indicator,vOPStructure-vOPObjectRoot)");
+                    if (code < 0 || light < code
+                            || !shader.contains("uOPInterior!=0 && vOPObjectKind==2 && vOPOpening>=0")
+                            || !shader.contains("indicator>=9 ? vec3(205.0,40.0,24.0) : vec3(228.0,115.0,38.0)")
+                            || shader.indexOf("glow=true;", light) < 0
+                            || shader.indexOf("gAlbedo.rgb = gAlbedo.rgb*oldPointRoomLight();") < light) {
+                        throw new AssertionError("Switch overlay escaped its model or room shading");
+                    }
+                    continue;
+                }
+                String shader = OverheadWeather.library(file, original);
+                int start = shader.indexOf("bool oldPointFloatingLamp");
+                int end = shader.indexOf("}", start);
+                String call = file.equals("volume.frag") ? "oldPointFloatingLamp(uLightPos[i].xyz)"
+                        : "oldPointFloatingLamp(lamp)";
+                if (start < 0 || end <= start || !shader.contains(call) || shader.contains("oldPointSolidNear")
+                        || shader.substring(start, end).contains("uDepth")
+                        || !shader.substring(start, end).contains("uOPWeatherActive < 0.5")
+                        || !shader.substring(start, end).contains("planIndoorsAt(lamp)")) {
+                    throw new AssertionError("Indoor halo decision depends on depth jitter in " + file);
+                }
+            }
+        }
+    }
+
+    private static void playerMask() throws Exception {
+        String mask = PlayerOutline.shader("oldpoint_player_mask.frag", null);
+        String include = "lib/model_textures.glsl";
+        try (var stream = HookInliningTest.class.getResourceAsStream("/viewpoint/shaders/" + include)) {
+            if (stream == null || !mask.contains(include) || !mask.contains("modelTexel(vTexture")
+                    || mask.contains("uTextures[vTexture]")
+                    || !new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                            .contains("vec4 modelTexel(int slot, vec2 uv, vec2 dx, vec2 dy)")) {
+                throw new AssertionError("VP model texture lookup unavailable for player mask");
+            }
+        }
     }
 
     private static void grassShaders() throws Exception {
@@ -78,7 +250,21 @@ public final class HookInliningTest {
         System.out.println("PASS: Viewpoint grass storage and pass signatures and both grass shaders");
     }
 
-    private static void check(String nestedName, boolean hasFrame) throws Exception {
+    private static void weave(String hook, String owner, String method, int arity) throws Exception {
+        var target = Class.forName("viewpoint." + owner, false, HookInliningTest.class.getClassLoader());
+        net.bytebuddy.matcher.ElementMatcher.Junction<net.bytebuddy.description.method.MethodDescription> matcher =
+                named(method).and(net.bytebuddy.matcher.ElementMatchers.takesArguments(arity));
+        var methods = new net.bytebuddy.description.type.TypeDescription.ForLoadedType(target).getDeclaredMethods();
+        if (methods.filter(matcher).size() != 1) {
+            throw new AssertionError("Missing or ambiguous Viewpoint target for " + hook);
+        }
+        var woven = new ByteBuddy().redefine(target).visit(advice(hook).on(matcher)).make().getBytes();
+        if (!new String(woven, java.nio.charset.StandardCharsets.ISO_8859_1).contains("oldpoint/viewpoint/")) {
+            throw new AssertionError("Missing inlined bridge for " + hook);
+        }
+    }
+
+    private static Advice advice(String nestedName) throws Exception {
         String name = "oldpoint.viewpoint." + nestedName;
         byte[] source;
         try (var input =
@@ -125,14 +311,13 @@ public final class HookInliningTest {
                                     @Override
                                     public AnnotationVisitor visitParameterAnnotation(
                                             int parameter, String descriptor, boolean visible) {
-                                        String mapped =
-                                                descriptor.equals(PATCH + "Return;")
-                                                        ? ADVICE + "Return;"
-                                                        : descriptor.equals(PATCH + "Argument;")
-                                                                ? ADVICE + "Argument;"
-                                                                : descriptor.equals(PATCH + "This;")
-                                                                        ? ADVICE + "This;"
-                                                                        : descriptor;
+                                        String mapped = switch (descriptor) {
+                                            case PATCH + "Return;" -> ADVICE + "Return;";
+                                            case PATCH + "Argument;" -> ADVICE + "Argument;";
+                                            case PATCH + "This;" -> ADVICE + "This;";
+                                            case PATCH + "Local;" -> ADVICE + "Local;";
+                                            default -> descriptor;
+                                        };
                                         return super.visitParameterAnnotation(parameter, mapped, visible);
                                     }
                                 };
@@ -146,6 +331,12 @@ public final class HookInliningTest {
                         return defineClass(name, bytes, 0, bytes.length);
                     }
                 }.define();
+        return Advice.to(advice, ClassFileLocator.Simple.of(name, bytes));
+    }
+
+    private static void check(String nestedName, boolean hasFrame) throws Exception {
+        String name = "oldpoint.viewpoint." + nestedName;
+        var patch = advice(nestedName);
         Class<?>[] probeTypes = switch (nestedName) {
             case "Bridge$ZoomKeysPatch" -> new Class<?>[0];
             case "BloodFxCompat$FieldPatch" -> new Class<?>[] {org.joml.Matrix4f.class, float.class, float.class,
@@ -160,7 +351,7 @@ public final class HookInliningTest {
                     .defineMethod("probe", void.class, Visibility.PUBLIC, Ownership.STATIC)
                     .withParameters(probeTypes)
                     .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("probe")))
+                    .visit(patch.on(named("probe")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             Object[] values = new Object[probeTypes.length];
@@ -176,7 +367,7 @@ public final class HookInliningTest {
                     .defineMethod("object", type, Visibility.PUBLIC, Ownership.STATIC)
                     .withParameters(type)
                     .intercept(FixedValue.argument(0))
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("object")))
+                    .visit(patch.on(named("object")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             // Both a real return value and a square are required to reach the cross-package room check.
@@ -200,7 +391,7 @@ public final class HookInliningTest {
             Class<?> fixture = new ByteBuddy().subclass(Object.class).name("bloodfx.GpuFixture")
                     .defineMethod("render", void.class, Visibility.PUBLIC, Ownership.STATIC)
                     .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("render")))
+                    .visit(patch.on(named("render")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             var topDown = CameraController.class.getDeclaredField("topDown");
@@ -234,7 +425,7 @@ public final class HookInliningTest {
                     .withParameters(se.krka.kahlua.vm.KahluaTable.class, zombie.iso.IsoObject.class,
                             double.class, boolean.class)
                     .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("fetch")))
+                    .visit(patch.on(named("fetch")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             var fetch = fixture.getMethod("fetch", se.krka.kahlua.vm.KahluaTable.class, zombie.iso.IsoObject.class,
@@ -254,7 +445,7 @@ public final class HookInliningTest {
                     .defineMethod("probe", float.class, Visibility.PUBLIC, Ownership.STATIC)
                     .withParameters(int.class, float.class, float.class, float.class)
                     .intercept(FixedValue.value(123f))
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("probe")))
+                    .visit(patch.on(named("probe")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             var probe = fixture.getMethod("probe", int.class, float.class, float.class, float.class);
@@ -281,7 +472,7 @@ public final class HookInliningTest {
                     .defineMethod("moved", boolean.class, Visibility.PUBLIC)
                     .withParameters(long.class, boolean.class)
                     .intercept(FixedValue.value(true))
-                    .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("moved")))
+                    .visit(patch.on(named("moved")))
                     .make().load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                     .getLoaded();
             fixture.getMethod("moved", long.class, boolean.class).invoke(fixture.getConstructor().newInstance(), 1L, true);
@@ -295,7 +486,7 @@ public final class HookInliningTest {
                         .defineMethod("probe", boolean.class, Visibility.PUBLIC, Ownership.STATIC)
                         .withParameters(parameters)
                         .intercept(FixedValue.value(true))
-                        .visit(Advice.to(advice, ClassFileLocator.Simple.of(name, bytes)).on(named("probe")))
+                        .visit(patch.on(named("probe")))
                         .make()
                         .load(HookInliningTest.class.getClassLoader(), ClassLoadingStrategy.Default.WRAPPER)
                         .getLoaded();

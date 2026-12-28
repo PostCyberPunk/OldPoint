@@ -1,7 +1,6 @@
 package oldpoint.viewpoint;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -11,7 +10,6 @@ import viewpoint.core.Frame;
 import viewpoint.render.PackModel;
 import viewpoint.render.SceneData;
 import viewpoint.render.FrameContext;
-import viewpoint.platform.GlProgram;
 import zombie.characters.IsoGameCharacter;
 import zombie.iso.IsoWorld;
 import zombie.iso.objects.IsoTree;
@@ -20,13 +18,135 @@ import zombie.iso.objects.IsoTree;
 public final class TreeClearing {
     private record Chunk(int x, int y, int level) {}
 
-    record Selection(int x, int y, int width, int height, int floor, float[] cells, Map<Chunk, Long> hidden) {}
+    record Selection(int x, int y, int width, int height, int floor, float[] cells, Map<Chunk, Long> hidden) {
+        // The first plane belongs to the lowest possible root. Higher planes are allocated on demand.
+        int layers() {
+            return cells.length == 0 ? 0 : cells.length / (STRIDE * width * height);
+        }
+
+        int index(int tileX, int tileY, int level) {
+            int dx = tileX - x, dy = tileY - y;
+            if (dx < 0 || dx >= width || dy < 0 || dy >= height || level < floor) {
+                return -1;
+            }
+            int at = STRIDE * (((level - floor) * height + dy) * width + dx);
+            return at < cells.length ? at : -1;
+        }
+
+        long maskAt(int tileX, int tileY, int level) {
+            int cx = Math.floorDiv(tileX, 8), cy = Math.floorDiv(tileY, 8);
+            if (level < floor || level >= floor + layers() || cx * 8 + 7 < x || cy * 8 + 7 < y
+                    || cx * 8 >= x + width || cy * 8 >= y + height) {
+                return 0;
+            }
+            return hidden.getOrDefault(new Chunk(cx, cy, level), 0L);
+        }
+    }
 
     private static final Selection EMPTY = new Selection(0, 0, 0, 0, 0, new float[0], Map.of());
 
-    private record State(SceneData scene, Selection selection) {
+    // Each texel contains whole-tree fade, model identity, crown fade and estimated tree height.
+    private static final int STRIDE = 4;
+
+    /** Copy on first difference. Captured grids can still be in use on the drawing thread. */
+    static final class Grid {
+        private final int x, y, width, height, floor;
+        private final Selection base;
+        private float[] cells;
+        private Map<Chunk, Long> masks;
+        private boolean occupied;
+
+        Grid(Selection previous, int x, int y, int width, int height, int floor) {
+            this(previous, x, y, width, height, floor, floor);
+        }
+
+        Grid(Selection previous, int x, int y, int width, int height, int floor, int top) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+            this.floor = floor;
+            boolean same = x == previous.x && y == previous.y && width == previous.width
+                    && height == previous.height && floor == previous.floor && previous.layers() <= top - floor + 1;
+            base = same ? previous : EMPTY;
+        }
+
+        // Visit each occupied or previously occupied tile exactly once, including any felled trees.
+        void put(int tileX, int tileY, float progress, float model, float crop, float treeHeight) {
+            put(tileX, tileY, floor, progress, model, crop, treeHeight);
+        }
+
+        void put(int tileX, int tileY, int level, float progress, float model, float crop, float treeHeight) {
+            int at = STRIDE * (((level - floor) * height + tileY - y) * width + tileX - x);
+            occupied |= progress > 0 || crop > 0;
+            boolean fresh = at >= base.cells.length;
+            float was = fresh ? 0 : base.cells[at];
+            if (fresh ? progress == 0 && crop == 0
+                    : progress == was && model == base.cells[at + 1]
+                            && crop == base.cells[at + 2] && treeHeight == base.cells[at + 3]) {
+                return;
+            }
+            if (cells == null || at >= cells.length) {
+                float[] previous = cells == null ? base.cells : cells;
+                int required = STRIDE * width * height * (level - floor + 1);
+                cells = java.util.Arrays.copyOf(previous, Math.max(required, previous.length));
+            }
+            cells[at] = progress;
+            cells[at + 1] = model;
+            cells[at + 2] = crop;
+            cells[at + 3] = treeHeight;
+            if ((progress >= 1f) != (was >= 1f)) {
+                if (masks == null) {
+                    masks = new HashMap<>(base.hidden);
+                }
+                Chunk chunk = new Chunk(Math.floorDiv(tileX, 8), Math.floorDiv(tileY, 8), level);
+                long bit = 1L << (Math.floorMod(tileY, 8) * 8 + Math.floorMod(tileX, 8));
+                long old = masks.getOrDefault(chunk, 0L);
+                long next = progress >= 1f ? old | bit : old & ~bit;
+                if (next == 0) {
+                    masks.remove(chunk);
+                } else {
+                    masks.put(chunk, next);
+                }
+            }
+        }
+
+        Selection finish() {
+            if (!occupied) {
+                return EMPTY;
+            }
+            if (cells == null) {
+                return base;
+            }
+            return new Selection(x, y, width, height, floor, cells, masks == null ? base.hidden : Map.copyOf(masks));
+        }
+    }
+
+    private static final class State {
+        final SceneData scene;
+        final Selection selection;
+        boolean ready;
+        private int lastMesh = -1;
+        private long lastMask;
+
+        State(SceneData scene, Selection selection) {
+            this.scene = scene;
+            this.selection = selection;
+        }
+
         Map<Chunk, Long> hidden() {
             return selection.hidden;
+        }
+
+        long mask(int mesh) {
+            if (mesh != lastMesh) {
+                // Mesh origins are negative world X/Y, relative to the scene origin.
+                int x = (int) Math.round(-(scene.meshOffsets[mesh * 3] + scene.originX));
+                int y = (int) Math.round(-(scene.meshOffsets[mesh * 3 + 2] + scene.originZ));
+                lastMask = selection.maskAt(x, y, scene.meshes[mesh].level);
+                lastMesh = mesh;
+            }
+            return lastMask;
         }
     }
 
@@ -39,6 +159,7 @@ public final class TreeClearing {
     private static final float VEHICLE_FADE_PER_SECOND = 0.09f * 30;
     private static final Map<SceneData, Selection> snapshots = Collections.synchronizedMap(new WeakHashMap<>());
     private static final ThreadLocal<State> drawing = new ThreadLocal<>();
+    private static final ThreadLocal<boolean[]> outlineMeshes = new ThreadLocal<>();
     private static final Map<PackModel, Boolean> treeModels = new WeakHashMap<>();
     /** Models Viewpoint binds to an IsoTree sprite: a tree in any pack, whatever its folder is called. */
     private static final Map<PackModel, Boolean> boundTrees = Collections.synchronizedMap(new WeakHashMap<>());
@@ -46,15 +167,6 @@ public final class TreeClearing {
     private static boolean reported;
     private static boolean reportedActive;
     private static boolean outlinePass, failed;
-    private static Boolean savedDrawsTargeted;
-    private static Object savedDraws;
-    private static Field outlineMask;
-    private static Field targetedField, projectionField;
-    private static Method drawTarget;
-    private static Method drawNative;
-    private static Method modelDraws;
-    private static GlProgram nativeMask;
-
     private static Selection previous = EMPTY;
     private static long lastFrame;
     private static IsoGameCharacter owner;
@@ -96,15 +208,63 @@ public final class TreeClearing {
 
     public static void begin(SceneData scene) {
         Selection selected = snapshots.get(scene);
-        drawing.set(selected == null ? null : new State(scene, selected));
+        drawing.set(selected == null || selected.hidden.isEmpty() ? null : new State(scene, selected));
     }
 
     public static void end() {
         drawing.remove();
     }
 
-    /** On foot, how far trees in the view cone clear: Peek a View's 7 tiles plus a tree's height. */
-    private static final float LOOK_RANGE = 10;
+    enum Mode {
+        NORMAL, TRUNK, OUTLINE, TRUNK_OUTLINE
+    }
+
+    // Approximate heights of VP's 2x native tree cards above their root, by IsoTree size.
+    private static final float[] HEIGHTS = {0.64f, 1.1f, 1.9f, 2.7f, 4f, 6f, 8.5f, 11f};
+    private static final float STOREY = (float) CutawayProjection.STOREY;
+    private static final float MAX_HEIGHT = HEIGHTS[HEIGHTS.length - 1];
+    private static final float BALCONY_RANGE = 9;
+
+    static int lowestRoot(int level) {
+        // No search below ground, or below the reach of an XXL canopy.
+        return level <= 0 ? level : Math.max(0, level - (int) (MAX_HEIGHT / STOREY));
+    }
+
+    static Mode mode(float dx, float dy, float towardX, float towardY, float slope, float range, float height) {
+        float d2 = dx * dx + dy * dy;
+        if (range <= 0 || d2 > 4 * range * range) {
+            return Mode.NORMAL;
+        }
+        float close = Math.min(5, range * 0.5f);
+        if (d2 <= close * close) {
+            return Mode.TRUNK_OUTLINE;
+        }
+        if (blocks(dx, dy, towardX, towardY, slope, height, 0)) {
+            return Mode.OUTLINE;
+        }
+        return d2 <= range * range ? Mode.TRUNK : Mode.NORMAL;
+    }
+
+    // Below the player, only the canopy reaches the walkway. The short trunk stays solid.
+    static boolean cutLower(float dx, float dy, float towardX, float towardY, float slope, float range,
+            float height, float rise) {
+        float d2 = dx * dx + dy * dy;
+        if (range <= 0 || height <= rise || d2 > 4 * range * range) {
+            return false;
+        }
+        float near = Math.min(range, BALCONY_RANGE);
+        return d2 <= near * near || blocks(dx, dy, towardX, towardY, slope, height, rise);
+    }
+
+    // The width still depends on the entire tree, even when the player is above its foot.
+    private static boolean blocks(float dx, float dy, float towardX, float towardY, float slope,
+            float height, float rise) {
+        float along = dx * towardX + dy * towardY;
+        float side = Math.abs(dx * towardY - dy * towardX);
+        float crown = Math.min(3.15f, 0.29f * height);
+        return along > 0 && side <= crown + 0.35f && rise + (along - crown) * slope <= height;
+    }
+
     /** Clearing around the aimed-at ground point, and how far its centre leans toward the camera. */
     private static final float AIM_RADIUS = 4;
     private static final float AIM_LEAN = 3;
@@ -119,34 +279,53 @@ public final class TreeClearing {
                 new org.joml.Vector3f(), new org.joml.Vector3f(), new org.joml.Vector3f()
             });
 
-    /** The areas whose trees clear this frame, in tile coordinates on the player's floor. */
+    /** The areas whose trees clear this frame, in horizontal tile coordinates. */
     private static final class Areas {
         float circleX, circleY, circleRadius;
-        boolean look;
-        float lookX, lookY, forwardX, forwardY, lookRange, lookCone;
+        float px, py, towardX, towardY, slope;
+        boolean driving;
         boolean aim;
         float aimX, aimY;
         boolean road;
         float roadX, roadY, roadDirX, roadDirY;
 
-        boolean contains(float x, float y) {
-            float dx = x - circleX, dy = y - circleY;
+        boolean candidate(float x, float y) {
+            float dx = x - px, dy = y - py;
             if (dx * dx + dy * dy <= circleRadius * circleRadius) {
                 return true;
             }
+            if (!driving) {
+                // Outside the near circle only a projected blocker or an aim target can change.
+                float cx = x - circleX, cy = y - circleY;
+                if (cx * cx + cy * cy <= circleRadius * circleRadius
+                        && blocks(dx, dy, towardX, towardY, slope, MAX_HEIGHT, 0)) {
+                    return true;
+                }
+            }
+            return extra(x, y);
+        }
+
+        Mode select(float x, float y, float height) {
+            if (driving) {
+                return Mode.OUTLINE;
+            }
+            Mode stage = mode(x - px, y - py, towardX, towardY, slope, circleRadius, height);
+            if (aim && stage != Mode.TRUNK_OUTLINE && extra(x, y)) {
+                return Mode.OUTLINE;
+            }
+            return stage;
+        }
+
+        boolean lower(float x, float y, float height, float rise) {
+            return cutLower(x - px, y - py, towardX, towardY, slope, circleRadius, height, rise);
+        }
+
+        private boolean extra(float x, float y) {
+            float dx, dy;
             if (aim) {
                 dx = x - aimX;
                 dy = y - aimY;
                 if (dx * dx + dy * dy <= AIM_RADIUS * AIM_RADIUS) {
-                    return true;
-                }
-            }
-            if (look) {
-                dx = x - lookX;
-                dy = y - lookY;
-                float distance = (float) Math.sqrt(dx * dx + dy * dy);
-                if (distance <= lookRange && distance > 0.001f
-                        && (dx * forwardX + dy * forwardY) / distance >= lookCone) {
                     return true;
                 }
             }
@@ -162,13 +341,16 @@ public final class TreeClearing {
     }
 
     public static void capture(Frame frame, IsoGameCharacter player, float cameraX, float cameraY) {
-        if (!enabled || radius <= 0 || IsoWorld.instance == null || IsoWorld.instance.getCell() == null) {
+        if (!active() || radius <= 0 || IsoWorld.instance == null || IsoWorld.instance.getCell() == null) {
             reset(frame.scene);
             return;
         }
         float range = radius;
-        int level = (int) Math.floor(player.getZ());
+        float playerZ = player.getZ();
+        int level = (int) Math.floor(playerZ);
+        int bottomLevel = lowestRoot(level);
         Areas areas = areas(player, level, range, cameraX, cameraY);
+        areas.slope = Math.abs((float) Math.tan(frame.viewPitch));
         float minXf = areas.circleX - areas.circleRadius, maxXf = areas.circleX + areas.circleRadius;
         float minYf = areas.circleY - areas.circleRadius, maxYf = areas.circleY + areas.circleRadius;
         if (areas.aim) {
@@ -177,11 +359,11 @@ public final class TreeClearing {
             minYf = Math.min(minYf, areas.aimY - AIM_RADIUS);
             maxYf = Math.max(maxYf, areas.aimY + AIM_RADIUS);
         }
-        if (areas.look) {
-            minXf = Math.min(minXf, areas.lookX - areas.lookRange);
-            maxXf = Math.max(maxXf, areas.lookX + areas.lookRange);
-            minYf = Math.min(minYf, areas.lookY - areas.lookRange);
-            maxYf = Math.max(maxYf, areas.lookY + areas.lookRange);
+        if (!areas.driving) {
+            minXf = Math.min(minXf, areas.px - range);
+            maxXf = Math.max(maxXf, areas.px + range);
+            minYf = Math.min(minYf, areas.py - range);
+            maxYf = Math.max(maxYf, areas.py + range);
         }
         if (areas.road) {
             float reach = ROAD_AHEAD + ROAD_HALF_WIDTH;
@@ -193,7 +375,9 @@ public final class TreeClearing {
         int minX = (int) Math.floor(minXf), minY = (int) Math.floor(minYf);
         int width = (int) Math.ceil(maxXf) - minX + 1, height = (int) Math.ceil(maxYf) - minY + 1;
         long now = System.nanoTime();
-        Selection old = owner == player && previous.floor == level ? previous : EMPTY;
+        // Keep common root planes while walking up and down a flight. A tree already faded
+        // at ground level must not reappear as a solid canopy on the first balcony frame.
+        Selection old = owner == player ? previous : EMPTY;
         float dt = Math.min(.05f, Math.max(0f, (now - lastFrame) * 1e-9f));
         lastFrame = now;
         owner = player;
@@ -201,58 +385,87 @@ public final class TreeClearing {
         float target = strength;
         // Retain only occupied cells outside the new footprint until they fade back in.
         int right = minX + width, bottom = minY + height;
-        for (int i = 0; i < old.cells.length; i += 2) {
-            if (old.cells[i] <= step) continue;
-            int x = old.x + i / 2 % old.width, y = old.y + i / 2 / old.width;
-            if (x < minX - 32 || x >= right + 32 || y < minY - 32 || y >= bottom + 32) continue;
-            minX = Math.min(minX,x);
-            minY = Math.min(minY,y);
-            right = Math.max(right,x+1);
-            bottom = Math.max(bottom,y+1);
+        if (old.x < minX || old.y < minY || old.x + old.width > right || old.y + old.height > bottom) {
+            for (int i = 0; i < old.cells.length; i += STRIDE) {
+                if (old.cells[i] <= step && old.cells[i + 2] <= step) {
+                    continue;
+                }
+                int row = i / STRIDE / old.width;
+                int root = old.floor + row / old.height;
+                if (root < bottomLevel || root > level) {
+                    continue;
+                }
+                int x = old.x + i / STRIDE % old.width, y = old.y + row % old.height;
+                if (x < minX - 32 || x >= right + 32 || y < minY - 32 || y >= bottom + 32) {
+                    continue;
+                }
+                minX = Math.min(minX, x);
+                minY = Math.min(minY, y);
+                right = Math.max(right, x + 1);
+                bottom = Math.max(bottom, y + 1);
+            }
         }
         width = right - minX;
         height = bottom - minY;
-        float[] cells = new float[2 * width * height];
-        HashMap<Chunk, Long> masks = new HashMap<>();
+        Grid grid = new Grid(old, minX, minY, width, height, bottomLevel, level);
+        for (int root = bottomLevel; root <= level; root++) {
+            float rise = root == level ? 0 : (playerZ - root) * STOREY;
+            captureLayer(grid, old, areas, root, rise, step, target);
+        }
+        previous = grid.finish();
+        snapshots.put(frame.scene, previous);
+    }
+
+    private static void captureLayer(Grid grid, Selection old, Areas areas, int level, float rise,
+            float step, float target) {
         var cell = IsoWorld.instance.getCell();
-        for (int y = minY; y < minY + height; y++) {
-            for (int x = minX; x < minX + width; x++) {
-                boolean selected = areas.contains(x + 0.5f, y + 0.5f);
-                int ox = x - old.x, oy = y - old.y;
-                float was = ox >= 0 && ox < old.width && oy >= 0 && oy < old.height
-                        ? old.cells[2 * (oy * old.width + ox)] : 0;
-                float progress = fade(was, selected ? target : 0, step);
-                if (progress <= 0) continue;
-                var square = cell.getGridSquare(x, y, level);
-                if (square == null) {
+        boolean lower = rise > 0;
+        boolean retained = level >= old.floor && level < old.floor + old.layers();
+        for (int y = grid.y; y < grid.y + grid.height; y++) {
+            for (int x = grid.x; x < grid.x + grid.width; x++) {
+                float tx = x + 0.5f, ty = y + 0.5f;
+                // Reject lower tiles that even the tallest tree could not reach before touching the cell.
+                boolean candidate = lower ? areas.lower(tx, ty, MAX_HEIGHT, rise) : areas.candidate(tx, ty);
+                if (!candidate && !retained) {
                     continue;
                 }
-                IsoTree tree = null;
-                Object objects = SquareObjects.of(square);
-                for (int i = 0, count = SquareObjects.size(objects); i < count; i++) {
-                    if (SquareObjects.get(objects, i) instanceof IsoTree t) {
-                        tree = t;
-                        break;
+                int at = retained ? old.index(x, y, level) : -1;
+                float was = at >= 0 ? old.cells[at] : 0;
+                float cut = at >= 0 ? old.cells[at + 2] : 0;
+                if (!candidate && was == 0 && cut == 0) {
+                    continue;
+                }
+                var square = cell.getGridSquare(x, y, level);
+                IsoTree tree = square == null ? null : square.getTree();
+                float treeHeight = tree == null ? 0
+                        : HEIGHTS[Math.max(0, Math.min(HEIGHTS.length, tree.getSize()) - 1)];
+                Mode stage = Mode.NORMAL;
+                if (candidate && tree != null) {
+                    if (!lower) {
+                        stage = areas.select(tx, ty, treeHeight);
+                    } else if (areas.lower(tx, ty, treeHeight, rise)) {
+                        stage = Mode.TRUNK;
                     }
                 }
-                if (tree == null) {
+                boolean outlined = stage == Mode.OUTLINE || stage == Mode.TRUNK_OUTLINE;
+                boolean trimmed = stage == Mode.TRUNK || stage == Mode.TRUNK_OUTLINE;
+                float progress = fade(was, outlined ? target : 0, step);
+                float crop = fade(cut, trimmed ? 1 : 0, step);
+                if (tree == null || progress == 0 && crop == 0) {
+                    if (was > 0 || cut > 0) {
+                        grid.put(x, y, level, 0, 0, 0, 0);
+                    }
                     continue;
                 }
-                int at = 2 * ((y - minY) * width + x - minX);
-                cells[at] = progress;
-                var bind = tree.getSprite() == null ? null : viewpoint.packs.ModelPacks.bind(tree.getSprite());
-                if (bind != null && bind.model != null) boundTrees.put(bind.model, Boolean.TRUE);
-                if (progress < 1f) {
-                    if (bind != null) cells[at+1] = bind.model.index + 1;
-                    continue;
+                var sprite = tree.getSprite();
+                var bind = sprite == null ? null : viewpoint.packs.ModelPacks.bind(tree, sprite);
+                var model = bind == null ? null : bind.model;
+                if (model != null) {
+                    boundTrees.put(model, Boolean.TRUE);
                 }
-                Chunk chunk = new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), level);
-                long bit = 1L << (Math.floorMod(y, 8) * 8 + Math.floorMod(x, 8));
-                masks.merge(chunk, bit, (a, b) -> a | b);
+                grid.put(x, y, level, progress, model == null ? 0 : model.index + 1, crop, treeHeight);
             }
         }
-        previous = new Selection(minX, minY, width, height, level, cells, Map.copyOf(masks));
-        snapshots.put(frame.scene, previous);
     }
 
     /** Moves the stored fade toward its goal at a fixed rate, the way vanilla moves a tree's alpha. */
@@ -263,11 +476,7 @@ public final class TreeClearing {
         return Math.max(goal, was - step);
     }
 
-    /**
-     * The player's own circle as before (the player on its far edge, centred toward the camera), plus Peek a View's
-     * reveals: on foot, trees in the view cone within LOOK_RANGE (a wider cone while aiming) and around the aimed-at
-     * ground point; in a vehicle, a circle around the car and the road ahead, behind when reversing.
-     */
+    /** The forward circle bounds possible occluders. Side and rear trees use the player's own radius. */
     private static Areas areas(IsoGameCharacter player, int level, float range, float cameraX, float cameraY) {
         Areas areas = new Areas();
         float px = player.getX(), py = player.getY();
@@ -277,22 +486,25 @@ public final class TreeClearing {
             towardX = cameraX / horizontal;
             towardY = cameraY / horizontal;
         }
+        areas.px = px;
+        areas.py = py;
+        areas.towardX = towardX;
+        areas.towardY = towardY;
         areas.circleX = px + towardX * range;
         areas.circleY = py + towardY * range;
         areas.circleRadius = range;
-        float forwardX = player.getForwardDirectionX(), forwardY = player.getForwardDirectionY();
-        float forwardLength = (float) Math.sqrt(forwardX * forwardX + forwardY * forwardY);
-        if (forwardLength > 0.0001f) {
-            forwardX /= forwardLength;
-            forwardY /= forwardLength;
-        }
         var vehicle = player.getVehicle();
         if (vehicle != null) {
+            areas.driving = true;
+            float forwardX = player.getForwardDirectionX(), forwardY = player.getForwardDirectionY();
+            float forwardLength = (float) Math.sqrt(forwardX * forwardX + forwardY * forwardY);
             // The circle sits on the car, so trees right beside it clear whichever way the camera turns.
             areas.circleX = px;
             areas.circleY = py;
             areas.circleRadius = Math.max(range, VEHICLE_COVER);
             if (forwardLength > 0.0001f) {
+                forwardX /= forwardLength;
+                forwardY /= forwardLength;
                 boolean reversing = vehicle.getCurrentSpeedKmHour() < -1;
                 areas.road = true;
                 areas.roadX = px;
@@ -302,25 +514,7 @@ public final class TreeClearing {
             }
             return areas;
         }
-        boolean aiming = player instanceof zombie.characters.IsoPlayer local && local.isAiming();
-        if (forwardLength > 0.0001f) {
-            float cone = -0.2f;
-            try {
-                cone = player.calculateVisibilityData().getCone();
-            } catch (RuntimeException ignored) {
-                // Keep the default cone.
-            }
-            // Vanilla's cone is a dot product against the direction to the player; flip it to face forward.
-            areas.look = true;
-            areas.lookX = px;
-            areas.lookY = py;
-            areas.forwardX = forwardX;
-            areas.forwardY = forwardY;
-            // Peek a View widens the cone by 0.3 for trees, and reaches one tile short of the radius unless aiming.
-            areas.lookRange = aiming ? LOOK_RANGE : Math.max(0, range - 1);
-            areas.lookCone = -(cone - 0.3f) - 0.05f;
-        }
-        if (aiming) {
+        if (player instanceof zombie.characters.IsoPlayer local && local.isAiming()) {
             var ray = aimRay.get();
             if (Pointer.ballisticsRay(level, ray[0], ray[1], ray[2])) {
                 areas.aim = true;
@@ -374,12 +568,8 @@ public final class TreeClearing {
             if (mesh < 0 || mesh >= scene.meshCount) {
                 return;
             }
-            // Mesh origins are negative world X/Y, relative to the scene origin.
-            int x = (int) Math.round(-(scene.meshOffsets[mesh * 3] + scene.originX));
-            int y = (int) Math.round(-(scene.meshOffsets[mesh * 3 + 2] + scene.originZ));
-            Long hidden =
-                    state.hidden().get(new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), scene.meshes[mesh].level));
-            if (hidden == null) {
+            long hidden = state.mask(mesh);
+            if (hidden == 0 && !outlinePass) {
                 return;
             }
             long visible = Integer.toUnsignedLong(runs[at + 2]) | ((long) runs[at + 3] << 32);
@@ -388,7 +578,8 @@ public final class TreeClearing {
             runs[at + 3] = (int) (visible >>> 32);
             if (!reportedActive) {
                 reportedActive = true;
-                System.out.println("[OldPoint] nearby 3D tree clearing active: " + model.obj.getName());
+                System.out.println("[OldPoint] nearby 3D tree clearing active: "
+                        + (model.obj == null ? model.index : model.obj.getName()));
             }
         } catch (ReflectiveOperationException error) {
             if (!reported) {
@@ -398,98 +589,35 @@ public final class TreeClearing {
         }
     }
 
-    /**
-     * Open Viewpoint's outline mask when hidden trees are the only silhouette. {@code mask} reads
-     * {@code ModelPass.draws()}, the blend copy made in {@code prepare}, not {@code scene.models}.
-     */
-    public static void beforeOutline(FrameContext frame, Object models) {
+    /** Select uploaded meshes without changing the player's loot target or VP's blend copy. */
+    static boolean[] chooseMeshes(FrameContext frame) {
         State state = drawing.get();
-        if (!enabled || failed || state == null || state.hidden().isEmpty() || models == null) {
-            return;
+        if (!enabled || failed || state == null || state.scene != frame.scene) {
+            return null;
         }
-        try {
-            if (drawTarget == null) {
-                Field mask = Class.forName("viewpoint.render.TargetOutline").getDeclaredField("mask");
-                Method draw =
-                        Class.forName("viewpoint.render.PackDraws")
-                                .getDeclaredMethod(
-                                        "drawTarget", SceneData.class, GlProgram.class, int.class, long.class);
-                Method draws = models.getClass().getDeclaredMethod("draws");
-                mask.setAccessible(true);
-                draw.setAccessible(true);
-                draws.setAccessible(true);
-                targetedField = frame.scene.models.getClass().getDeclaredField("targeted");
-                projectionField = FrameContext.class.getDeclaredField("plainViewProjection");
-                targetedField.setAccessible(true);
-                projectionField.setAccessible(true);
-                outlineMask = mask;
-                drawTarget = draw;
-                modelDraws = draws;
-                drawNative =
-                        Class.forName("viewpoint.render.Meshes")
-                                .getDeclaredMethod(
-                                        "draw", SceneData.class, GlProgram.class, byte.class, boolean[].class);
-                drawNative.setAccessible(true);
-            }
-            Object draws = modelDraws.invoke(models);
-            savedDraws = draws;
-            savedDrawsTargeted = targetedField.getBoolean(draws);
-            targetedField.setBoolean(draws, true);
-        } catch (ReflectiveOperationException | RuntimeException error) {
-            failOutline(error);
+        SceneData scene = frame.scene;
+        boolean[] chosen = outlineMeshes.get();
+        if (chosen == null || chosen.length < scene.meshCount) {
+            chosen = new boolean[Math.max(64, scene.meshes.length)];
+            outlineMeshes.set(chosen);
         }
+        boolean any = false;
+        for (int mesh = 0; mesh < scene.meshCount; mesh++) {
+            chosen[mesh] = (scene.meshFlags[mesh] & SceneData.VISIBLE) != 0
+                    && scene.meshes[mesh].arenaFirst >= 0 && state.mask(mesh) != 0;
+            any |= chosen[mesh];
+        }
+        return any ? chosen : null;
     }
 
-    public static void afterOutlineWorld(Object renderer, FrameContext frame) {
-        State state = drawing.get();
-        if (!enabled || failed || state == null || state.hidden().isEmpty() || drawTarget == null) {
+    public static void drawMask(FrameContext frame) {
+        boolean[] chosen = chooseMeshes(frame);
+        if (chosen == null) {
             return;
         }
         try {
-            GlProgram program = (GlProgram) outlineMask.get(renderer);
-            program.use();
-            program.set("uViewProjection", (org.joml.Matrix4f) projectionField.get(frame));
             outlinePass = true;
-            SceneData scene = frame.scene;
-            for (int mesh = 0; mesh < scene.meshCount; mesh++) {
-                if (scene.meshes[mesh].arenaFirst < 0 || !scene.meshes[mesh].hasModels()) {
-                    continue;
-                }
-                int x = (int) Math.round(-(scene.meshOffsets[mesh * 3] + scene.originX));
-                int y = (int) Math.round(-(scene.meshOffsets[mesh * 3 + 2] + scene.originZ));
-                Long trees =
-                        state.hidden()
-                                .get(new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), scene.meshes[mesh].level));
-                if (trees != null) {
-                    drawTarget.invoke(null, scene, program, mesh, trees.longValue());
-                }
-            }
-            // Draw folded cards into the same silhouette mask. Restrict the
-            // batch to selected tree chunks; the vertex mask rejects all other
-            // surfaces, packed models, shrubs and grass within those chunks.
-            if (nativeMask == null) {
-                nativeMask = GlProgram.create("OldPoint native tree mask", "shadow.vert", "target_mask.frag");
-                nativeMask.sampler("uTexture", 0);
-                nativeMask.sampler("uPlantSlots", 48);
-            }
-            boolean[] chosen = new boolean[scene.meshCount];
-            for (int mesh = 0; mesh < scene.meshCount; mesh++) {
-                int x = (int) Math.round(-(scene.meshOffsets[mesh * 3] + scene.originX));
-                int y = (int) Math.round(-(scene.meshOffsets[mesh * 3 + 2] + scene.originZ));
-                chosen[mesh] =
-                        state.hidden()
-                                .containsKey(
-                                        new Chunk(Math.floorDiv(x, 8), Math.floorDiv(y, 8), scene.meshes[mesh].level));
-            }
-            nativeMask.use();
-            nativeMask.set("uViewProjection", (org.joml.Matrix4f) projectionField.get(frame));
-            nativeMask.set("uEye", frame.eyeX, frame.eyeY, frame.eyeZ);
-            nativeMask.setInt("uOPTreeMaskPass", 1);
-            try {
-                drawNative.invoke(null, scene, nativeMask, SceneData.VISIBLE, chosen);
-            } finally {
-                nativeMask.setInt("uOPTreeMaskPass", 0);
-            }
+            drawing.get().ready = TreeOutline.draw(frame, chosen);
         } catch (ReflectiveOperationException | RuntimeException error) {
             failOutline(error);
         } finally {
@@ -497,15 +625,14 @@ public final class TreeClearing {
         }
     }
 
-    public static void restoreTargeted(FrameContext frame) {
-        if (frame != null && savedDraws != null && savedDrawsTargeted != null) {
+    public static void composite() {
+        State state = drawing.get();
+        if (state != null && state.ready && enabled && !failed) {
+            state.ready = false;
             try {
-                targetedField.setBoolean(savedDraws, savedDrawsTargeted);
-            } catch (IllegalAccessException | RuntimeException error) {
+                TreeOutline.composite();
+            } catch (RuntimeException error) {
                 failOutline(error);
-            } finally {
-                savedDraws = null;
-                savedDrawsTargeted = null;
             }
         }
     }
