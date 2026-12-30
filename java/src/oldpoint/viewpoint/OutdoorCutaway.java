@@ -221,9 +221,11 @@ final class OutdoorCutaway {
         // Extended wall targets must never collapse distant roofs.
         var body = CutawayGeometry.Target.body(player.getX(), player.getY());
         List<CutawayGeometry.Target> targets = includeWalls ? OutdoorTargets.capture(player, eye, peekRoom) : List.of();
+        List<CutawayGeometry.Target> peeked = peekedTargets(player, cell, floor, peekRoom);
         var buildings = local(player, now);
+        List<BuildingDef> peekedBuildings = peekedBuildings(cell, floor, peeked);
         for (var building : buildings) {
-            if (obstructs(building, camera, body)) {
+            if (obstructs(building, camera, body) || obstructsPeekedRoom(building, camera, peeked)) {
                 held.put(building, now);
             }
         }
@@ -243,7 +245,13 @@ final class OutdoorCutaway {
         // Keep stable candidate order so small camera changes do not invalidate
         // roof caches merely by reordering the same selected buildings.
         for (var b : buildings) {
-            if (b != cover && held.containsKey(b)) {
+            if (b != cover && (held.containsKey(b) || peekedBuildings.contains(b))) {
+                selected.add(b);
+                upper.add(new Layout.Rect(b.getX(), b.getY(), b.getW(), b.getH()));
+            }
+        }
+        for (var b : peekedBuildings) {
+            if (b != cover && !selected.contains(b)) {
                 selected.add(b);
                 upper.add(new Layout.Rect(b.getX(), b.getY(), b.getW(), b.getH()));
             }
@@ -279,6 +287,8 @@ final class OutdoorCutaway {
                         if (!p.has(kind == 1 ? IsoFlagType.WallN : IsoFlagType.WallW)
                                 && !p.has(kind == 1 ? "WallN" : "WallW")
                                 && !p.has(kind == 1 ? IsoFlagType.cutN : IsoFlagType.cutW)
+                                && !p.has(kind == 1 ? IsoFlagType.WindowN : IsoFlagType.WindowW)
+                                && !p.has(kind == 1 ? IsoFlagType.DoorWallN : IsoFlagType.DoorWallW)
                                 && !p.has(kind == 1 ? "WallNW" : "WallSE")) {
                             continue;
                         }
@@ -426,6 +436,77 @@ final class OutdoorCutaway {
                                 camera, r.x - 0.25, r.y - 0.25, bottom, r.x + r.w + 0.25, r.y + r.h + 0.25, top);
                 if (volume.overlaps(body)) {
                     return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static List<CutawayGeometry.Target> peekedTargets(
+            IsoPlayer player, IsoCell cell, int floor, long peekRoom) {
+        if (peekRoom == -1) {
+            return List.of();
+        }
+        int cx = (int) Math.floor(player.getX()), cy = (int) Math.floor(player.getY());
+        ArrayList<CutawayGeometry.Target> result = new ArrayList<>();
+        for (int y = cy - OutdoorTargets.NATIVE_RANGE; y <= cy + OutdoorTargets.NATIVE_RANGE; y++) {
+            for (int x = cx - OutdoorTargets.NATIVE_RANGE; x <= cx + OutdoorTargets.NATIVE_RANGE; x++) {
+                var square = cell.getGridSquare(x, y, floor);
+                if (square != null && square.getRoomID() == peekRoom) {
+                    result.add(CutawayGeometry.Target.tile(x, y));
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static List<BuildingDef> peekedBuildings(
+            IsoCell cell, int floor, List<CutawayGeometry.Target> peeked) {
+        ArrayList<BuildingDef> result = new ArrayList<>();
+        for (var target : peeked) {
+            var square = cell.getGridSquare((int) Math.floor(target.x()), (int) Math.floor(target.y()), floor);
+            if (square == null) {
+                continue;
+            }
+            var room = square.getRoom();
+            var owner = room == null ? null : room.getRoomDef().getBuilding();
+            if (owner == null && square.getBuilding() != null) {
+                owner = square.getBuilding().getDef();
+            }
+            if (owner == null) {
+                owner = square.associatedBuilding;
+            }
+            if (owner == null && square.getRoofHideBuilding() != null) {
+                owner = square.getRoofHideBuilding().getDef();
+            }
+            if (owner != null && !result.contains(owner)) {
+                result.add(owner);
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private static boolean obstructsPeekedRoom(
+            BuildingDef building, CutawayProjection.Camera camera, List<CutawayGeometry.Target> peeked) {
+        if (peeked.isEmpty()) {
+            return false;
+        }
+        int floor = camera.floor();
+        for (var room : building.getRooms()) {
+            if (room.level != floor) {
+                continue;
+            }
+            double bottom = floor * STOREY, top = (floor + 1) * STOREY;
+            for (var rect : room.getRects()) {
+                for (var target : peeked) {
+                    int x = (int) Math.floor(target.x()), y = (int) Math.floor(target.y());
+                    if (x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h) {
+                        var volume = CutawayProjection.prism(camera, rect.x - 0.25, rect.y - 0.25, bottom,
+                                rect.x + rect.w + 0.25, rect.y + rect.h + 0.25, top);
+                        if (volume.overlaps(target)) {
+                            return true;
+                        }
+                    }
                 }
             }
         }

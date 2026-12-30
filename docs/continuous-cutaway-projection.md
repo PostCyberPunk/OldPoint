@@ -2,7 +2,7 @@
 
 Wall cutaway consists of target-space selection, continuous projection, endpoint contours and GPU clipping. Capture supplies room, visibility, peeking and object-existence semantics; projection does not replace game semantics.
 
-Outdoor cutaways protect the player, nearby visible outdoor space and native window peeking. Moving the reticle does not add targets. Extended wall targets exclude building interiors. The player's position determines roof selection.
+Outdoor cutaways protect the player, nearby visible outdoor space and native window peeking. Tiles in the native peeked room remain cutaway targets even when ordinary outdoor visibility excludes them. A peeked room can also select its own building roof even when the player and camera are on the same exterior side. Window and door-wall flags identify those wall segments even when generic cut flags are absent. Moving the reticle does not add targets. Extended wall targets exclude building interiors. The player's position determines roof selection otherwise.
 
 `OutdoorCutaway` checks the viewed square for a native roof owner or matching `emptyoutside` room. A mapped outdoor landing, its deck or the flight of stairs below can select the entire building for roof removal, including both wings of a motel. The walkway test checks for a solid floor, stairs to the next floor, or a railing adjacent to a floor in the same outdoor room. Decorative eaves alone leave the building intact and suppress the local player-built roof search. Moving to a new viewed square refreshes the selection immediately.
 
@@ -76,6 +76,8 @@ Companion faces are `maskOnly`: they do not enter main-wall selection, feed adja
 # 墙体遮挡
 
 墙体遮挡分为目标空间选择、连续投影选墙、端点轮廓和 GPU 裁剪四个阶段。房间、可见性、窥视和对象存在条件由捕获端提供；几何投影不替代游戏语义。
+
+室外切面保护人物、附近可见室外空间和原版探窗目标。原版探窗房间内的格子即使不属于普通室外可见范围，也仍作为切面目标。探窗命中的室内房间也会选中所属建筑屋顶，即使人物与相机处于建筑同一外侧。窗户和门墙标记即使没有通用 cut 标记，也会识别对应墙段。移动准星不会扩展目标；扩展墙体目标排除建筑内部。其他情况下，屋顶选区依据人物位置。
 
 `OutdoorCutaway` 按当前视角所在格检查原版屋顶归属和 `emptyoutside` 房间。室外平台、平台下方和楼梯可选中整栋所属建筑的屋顶，覆盖旅馆两翼。判断上方外廊时要求有实心地板、通往上一层的楼梯，或与同一外廊地板相邻的栏杆。单独的装饰挑檐保留原有建筑，并跳过自建房屋的局部屋顶搜索。切换视角所在格后立即刷新选择。
 

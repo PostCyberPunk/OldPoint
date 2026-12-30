@@ -24,6 +24,7 @@ public final class Interior {
     private static volatile OcclusionSnapshot latest;
     private static boolean reported;
     private static int reportedRoom;
+    private static String reportedOutdoorRoof;
 
     private Interior() {}
 
@@ -83,6 +84,7 @@ public final class Interior {
         RoomBoundary.clear();
         BuiltUpperFloors.clear();
         VehiclePicking.clear();
+        reportedOutdoorRoof = null;
     }
 
     public static void begin(SceneData scene) {
@@ -312,6 +314,33 @@ public final class Interior {
                 roofTop = Math.min(31, roofTop);
             }
             var roof = RoofEdges.capture(player, roofRegions, roofTop, outdoor);
+            if (outdoor != null) {
+                var selection =
+                        "peek="
+                                + IsoWorld.instance.getCell().playerWindowPeekingRoomId[player.getIndex()]
+                                + ", floor="
+                                + floor
+                                + ", buildings="
+                                + outdoor.buildings().stream()
+                                        .map(b -> b.getX() + ":" + b.getY() + ":" + b.getW() + ":" + b.getH())
+                                        .toList()
+                                + ", upper="
+                                + outdoor.upper()
+                                + ", roofRegions="
+                                + roofRegions
+                                + ", roofTop="
+                                + roofTop
+                                + ", walls="
+                                + outdoor.walls().size()
+                                + ", roofArt="
+                                + roof.edges().size()
+                                + ", packedTrim="
+                                + roof.fascia().size();
+                if (!selection.equals(reportedOutdoorRoof)) {
+                    reportedOutdoorRoof = selection;
+                    System.out.println("[OldPoint] outdoor roof selection: " + selection);
+                }
+            }
             OcclusionSnapshot state =
                     new OcclusionSnapshot(
                             frame.scene.originX,

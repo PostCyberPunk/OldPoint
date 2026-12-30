@@ -55,6 +55,7 @@ public final class RoofModels {
     private static Map<PackModel, Map<Chunk, Long>> retained;
     private static Map<PackModel, Map<Chunk, Long>> completedModels = Map.of();
     private static long completedAt;
+    private static String reportedOutdoorScan;
 
     static void clear() {
         snapshots.clear();
@@ -72,6 +73,7 @@ public final class RoofModels {
         retained = null;
         completedModels = Map.of();
         completedAt = 0;
+        reportedOutdoorScan = null;
     }
 
     static final int NEARBY_RADIUS = 12;
@@ -282,6 +284,30 @@ public final class RoofModels {
         completedModels = freeze(models);
         completedSources = sources;
         completedAt = System.nanoTime();
+        if (outdoor != null) {
+            int chunks = completedModels.values().stream().mapToInt(Map::size).sum();
+            var summary =
+                    "floor="
+                            + key.floor
+                            + ", top="
+                            + key.top
+                            + ", owners="
+                            + outdoor.buildings().stream()
+                                    .map(b -> b.getX() + ":" + b.getY() + ":" + b.getW() + ":" + b.getH())
+                                    .toList()
+                            + ", regions="
+                            + key.regions
+                            + ", sources="
+                            + completedSources.size()
+                            + ", models="
+                            + completedModels.size()
+                            + ", chunks="
+                            + chunks;
+            if (!summary.equals(reportedOutdoorScan)) {
+                reportedOutdoorScan = summary;
+                System.out.println("[OldPoint] outdoor roof model scan: " + summary);
+            }
+        }
         request = null;
         scan = null;
         pending = null;

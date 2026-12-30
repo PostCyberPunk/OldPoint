@@ -99,12 +99,13 @@ final class OutdoorTargets {
         for (int y = cy - NATIVE_RANGE; y <= cy + NATIVE_RANGE; y++) {
             for (int x = cx - NATIVE_RANGE; x <= cx + NATIVE_RANGE; x++) {
                 var square = cell.getGridSquare(x, y, eye.floor());
-                if (square == null || !square.isCouldSee(playerIndex)) {
+                if (square == null) {
                     continue;
                 }
                 boolean peeked = peekRoom != -1 && square.getRoomID() == peekRoom;
-                if (!peeked
-                        && (square.getBuilding() != null || !CutawayGeometry.protectsSpace(eye, x + 0.5f, y + 0.5f))) {
+                if ((!peeked && !square.isCouldSee(playerIndex))
+                        || (!peeked && (square.getBuilding() != null
+                                || !CutawayGeometry.protectsSpace(eye, x + 0.5f, y + 0.5f)))) {
                     continue;
                 }
                 targets.add(CutawayGeometry.Target.tile(x, y));
