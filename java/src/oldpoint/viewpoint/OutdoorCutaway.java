@@ -385,6 +385,7 @@ final class OutdoorCutaway {
 
     // A whole building must not collapse just because the body and eaves margins overlap.
     // Reject each unpadded room on the far side of an exterior face, including courtyard wings.
+    //NOTE:This could be it
     private static boolean sameExterior(CutawayProjection.Camera camera, CutawayGeometry.Target body,
             int left, int top, int right, int bottom) {
         return body.x() <= left && camera.x() <= left * camera.w()
@@ -394,9 +395,9 @@ final class OutdoorCutaway {
     }
 
     private static boolean obstructs(BuildingDef b, CutawayProjection.Camera camera, CutawayGeometry.Target body) {
-        if (sameExterior(camera, body, b.getX(), b.getY(), b.getX2(), b.getY2())) {
-            return false;
-        }
+//        if (sameExterior(camera, body, b.getX(), b.getY(), b.getX2(), b.getY2())) {
+//            return false;
+//        }
         int floor = camera.floor();
         int maxLevel = b.getMaxLevel();
         float low = floor * STOREY + 0.12f;
@@ -418,9 +419,9 @@ final class OutdoorCutaway {
             double bottom = Math.max(low, room.level * STOREY);
             double top = (room.level + 1) * STOREY + (room.level == maxLevel ? STOREY : 0);
             for (var r : room.getRects()) {
-                if (sameExterior(camera, body, r.x, r.y, r.x + r.w, r.y + r.h)) {
-                    continue;
-                }
+//                if (sameExterior(camera, body, r.x, r.y, r.x + r.w, r.y + r.h)) {
+//                    continue;
+//                }
                 var volume =
                         CutawayProjection.prism(
                                 camera, r.x - 0.25, r.y - 0.25, bottom, r.x + r.w + 0.25, r.y + r.h + 0.25, top);
