@@ -32,6 +32,13 @@ public final class CutawaySelectionTest {
         return square;
     }
 
+    private static IsoGridSquare roomSquare(RoomDef room, int x, int y) {
+        var square = square(x, y, room.level);
+        square.room = new IsoRoom(room);
+        square.visible = true;
+        return square;
+    }
+
     private static IsoPlayer reset() {
         IsoWorld.instance = new IsoWorld();
         RoomWallOcclusion.clear();
@@ -114,6 +121,7 @@ public final class CutawaySelectionTest {
         var room = new RoomDef();
         room.rects.add(new RoomDef.RoomRect(def.x, def.y, def.w, def.h));
         def.rooms.add(room);
+        roomSquare(room, 0, -1);
         // None of the side segments projects onto the player or a visible outdoor tile.
         physicalWall(2, -4, true, building);
         physicalWall(-2, 0, true, null);
@@ -186,6 +194,7 @@ public final class CutawaySelectionTest {
                 physicalWall(x, y, true, building);
             }
         }
+        roomSquare(room, 0, -1);
         // The central obstruction comes after more than 128 physical candidates in scan order.
         physicalWall(0, 0, true, null);
         var projected = OutdoorCutaway.capture(player, eye);
@@ -216,19 +225,19 @@ public final class CutawaySelectionTest {
             player.y = dy * 2.15f;
             player.square = square((int) Math.floor(player.x), (int) Math.floor(player.y));
             physicalWall(dx * 2, dy * 2, dy != 0, building);
-            var front = new Layout.Sight(player.x, player.y, 0.8f, dx * 18, dy * 18, 13, 0);
+            int nearestX = Math.max(room.rects.get(0).x,
+                    Math.min((int) Math.floor(player.x), room.rects.get(0).x + room.rects.get(0).w - 1));
+            int nearestY = Math.max(room.rects.get(0).y,
+                    Math.min((int) Math.floor(player.y), room.rects.get(0).y + room.rects.get(0).h - 1));
+            var nearest = roomSquare(room, nearestX, nearestY);
+            nearest.visible = false;
+            roomSquare(room, -2, -2).visible = true;
             var rear = new Layout.Sight(player.x, player.y, 0.8f, -dx * 18, -dy * 18, 13, 0);
-            var visible = OutdoorCutaway.capture(player, front);
-            check("solid exterior retains wall and roof " + side,
-                    visible.walls().isEmpty() && visible.upper().isEmpty() && visible.buildings().isEmpty());
-            // A courtyard or balcony may be inside the overall bounds but outside the room.
-            def.x = def.y = -4;
-            def.w = def.h = 8;
+            check("an unseen nearest room tile does not collapse the building " + side,
+                    OutdoorCutaway.capture(player, rear).buildings().isEmpty());
+            nearest.visible = true;
             OutdoorCutaway.clear();
-            check("walkway outside room stays covered " + side,
-                    OutdoorCutaway.capture(player, front).buildings().isEmpty());
-            OutdoorCutaway.clear();
-            check("opposite camera still cuts obstructing building " + side,
+            check("the visible nearest room tile permits the obstructing-building cut " + side,
                     OutdoorCutaway.capture(player, rear).buildings().contains(def));
         }
     }

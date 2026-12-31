@@ -32,7 +32,7 @@ Shop overhangs use `industry_01_24–27` and `location_shop_zippee_01_48–51`. 
 
 Homogeneous camera coordinates distinguish an orthographic camera direction (`w=0`) from a finite perspective camera position (`w=1`); both use plane constraints and polygon clipping. Native orthographic reference input is `(3,3,H,0)`, where `H=2.4494896`, and positive-area coverage for north and west walls can be compared to the game's six-tile bytecode template. Viewpoint's finite perspective camera need not match that fixed orthographic view.
 
-Buildings use projected cuboids refined by actual room rectangles, retaining courtyards and concavities. At or below wall-top height, clipping directly to the finite target region avoids divergent vertices. Query buffers are thread-local rather than allocating polygon arrays per target. For remaining projection candidates, before applying the body and eaves margins, reject a building or individual room when the player centre and camera occupy the same exterior side of one of its faces. This keeps solid walls and upper storeys intact when standing outside against a wall, including open courtyards within a larger building outline.
+Buildings use projected cuboids refined by actual room rectangles, retaining courtyards and concavities. At or below wall-top height, clipping directly to the finite target region avoids divergent vertices. Query buffers are thread-local rather than allocating polygon arrays per target. For buildings with room metadata, an outdoor cutaway is eligible only when the nearest tile in a room is loaded, belongs to that room, and is visible to the player according to `isCouldSee`. This keeps an unseen room from triggering a cutaway merely because its projected volume overlaps the body; checking the nearest room tile avoids scanning the room's full footprint. Buildings without room metadata retain the existing projected-volume fallback.
 
 ## Endpoint Contours
 
@@ -104,7 +104,7 @@ Companion faces are `maskOnly`: they do not enter main-wall selection, feed adja
 
 相机采用齐次表示：`w=0` 为朝向正交相机的方向，`w=1` 为有限透视相机的位置。两者共用平面约束和多边形裁剪。原版参考正交输入是 `(3,3,H,0)`，`H=2.4494896`；北墙、西墙的正面积覆盖可与游戏字节码中的六格模板对照。实际俯视使用 Viewpoint 的有限透视相机，覆盖不必与原版固定正交视角相同。
 
-建筑使用六面体投影，并按真实房间矩形细化，保留庭院和凹形空隙。相机与墙顶等高或低于墙顶时，直接以平面约束裁剪到有限目标区域，避免发散顶点。查询缓冲为线程局部，不为每个目标分配新的多边形数组。对其余投影候选，在加入人物与屋檐余量前，先检查建筑和每个房间的真实边界。若人物中心与相机在某一面的同一外侧，排除该遮挡候选，避免贴墙或在建筑范围内的露天庭院行走时误切整栋楼。
+建筑使用六面体投影，并按真实房间矩形细化，保留庭院和凹形空隙。相机与墙顶等高或低于墙顶时，直接以平面约束裁剪到有限目标区域，避免发散顶点。查询缓冲为线程局部，不为每个目标分配新的多边形数组。对于含房间元数据的建筑，室外 cutaway 仅在房间中最近的格子已加载、确实属于该房间且通过玩家的 `isCouldSee` 可见性判断时触发。这样可避免玩家看不到的房间仅因投影体积与人物相交而触发 cutaway，同时只检查最近格子，不扫描整个房间。没有房间元数据的建筑仍沿用原有的投影体积判断。
 
 ## 端点轮廓
 

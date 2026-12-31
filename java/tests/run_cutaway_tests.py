@@ -64,7 +64,9 @@ public class IsoBuilding {
     "zombie/iso/areas/IsoRoom.java": """package zombie.iso.areas;
 public class IsoRoom {
     public long id = 1;
-    public final zombie.iso.RoomDef def = new zombie.iso.RoomDef();
+    public final zombie.iso.RoomDef def;
+    public IsoRoom(){this(new zombie.iso.RoomDef());}
+    public IsoRoom(zombie.iso.RoomDef def){this.def=def;}
     public zombie.iso.RoomDef getRoomDef(){return def;}
 }
 """,

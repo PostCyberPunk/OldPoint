@@ -223,7 +223,7 @@ final class OutdoorCutaway {
         List<CutawayGeometry.Target> targets = includeWalls ? OutdoorTargets.capture(player, eye, peekRoom) : List.of();
         var buildings = local(player, now);
         for (var building : buildings) {
-            if (obstructs(building, camera, body)) {
+            if (obstructs(player, building, camera, body)) {
                 held.put(building, now);
             }
         }
@@ -383,20 +383,8 @@ final class OutdoorCutaway {
                 && Math.abs(a.cup() - b.cup()) < 0.08f;
     }
 
-    // A whole building must not collapse just because the body and eaves margins overlap.
-    // Reject each unpadded room on the far side of an exterior face, including courtyard wings.
-    private static boolean sameExterior(CutawayProjection.Camera camera, CutawayGeometry.Target body,
-            int left, int top, int right, int bottom) {
-        return body.x() <= left && camera.x() <= left * camera.w()
-                || body.x() >= right && camera.x() >= right * camera.w()
-                || body.y() <= top && camera.y() <= top * camera.w()
-                || body.y() >= bottom && camera.y() >= bottom * camera.w();
-    }
-
-    private static boolean obstructs(BuildingDef b, CutawayProjection.Camera camera, CutawayGeometry.Target body) {
-        if (sameExterior(camera, body, b.getX(), b.getY(), b.getX2(), b.getY2())) {
-            return false;
-        }
+    private static boolean obstructs(
+            IsoPlayer player, BuildingDef b, CutawayProjection.Camera camera, CutawayGeometry.Target body) {
         int floor = camera.floor();
         int maxLevel = b.getMaxLevel();
         float low = floor * STOREY + 0.12f;
@@ -412,15 +400,12 @@ final class OutdoorCutaway {
             return true;
         }
         for (var room : rooms) {
-            if (room.level < floor) {
+            if (room.level < floor || !canSeeNearestRoomSquare(player, room)) {
                 continue;
             }
             double bottom = Math.max(low, room.level * STOREY);
             double top = (room.level + 1) * STOREY + (room.level == maxLevel ? STOREY : 0);
             for (var r : room.getRects()) {
-                if (sameExterior(camera, body, r.x, r.y, r.x + r.w, r.y + r.h)) {
-                    continue;
-                }
                 var volume =
                         CutawayProjection.prism(
                                 camera, r.x - 0.25, r.y - 0.25, bottom, r.x + r.w + 0.25, r.y + r.h + 0.25, top);
@@ -430,5 +415,34 @@ final class OutdoorCutaway {
             }
         }
         return false;
+    }
+
+    private static boolean canSeeNearestRoomSquare(IsoPlayer player, RoomDef room) {
+        int playerX = (int) Math.floor(player.getX());
+        int playerY = (int) Math.floor(player.getY());
+        int nearestX = 0;
+        int nearestY = 0;
+        double nearestDistance = Double.POSITIVE_INFINITY;
+        for (var rect : room.getRects()) {
+            if (rect.w <= 0 || rect.h <= 0) {
+                continue;
+            }
+            int x = Math.max(rect.x, Math.min(playerX, rect.x + rect.w - 1));
+            int y = Math.max(rect.y, Math.min(playerY, rect.y + rect.h - 1));
+            double dx = x + 0.5 - player.getX();
+            double dy = y + 0.5 - player.getY();
+            double distance = dx * dx + dy * dy;
+            if (distance < nearestDistance) {
+                nearestDistance = distance;
+                nearestX = x;
+                nearestY = y;
+            }
+        }
+        if (!Double.isFinite(nearestDistance)) {
+            return false;
+        }
+        var square = IsoWorld.instance.getCell().getGridSquare(nearestX, nearestY, room.level);
+        return square != null && square.getRoom() != null
+                && square.getRoom().getRoomDef() == room && square.isCouldSee(player.getIndex());
     }
 }
