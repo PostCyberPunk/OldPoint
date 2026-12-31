@@ -199,7 +199,10 @@ final class OutdoorCutaway {
             }
         }
         // Native FBO rendering normally refreshes peek state. A balcony uses room selection instead.
+        //NOTE: log here
+        //FIX: the peekRoom only update when switch back from vanilla view. keep tracking
         long peekRoom = includeWalls && balcony == null ? cell.playerWindowPeekingRoomId[player.getIndex()] : -1;
+        System.out.println("[OldPoint] peekRoom id="+peekRoom);
         long now = System.nanoTime();
         var old = cached;
         boolean same =
